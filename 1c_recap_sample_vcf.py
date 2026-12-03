@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """
-Post-process one newly_sex_linked.slim output (untested draft).
+Post-process one 1a_newly_sex_linked.slim output (untested draft).
 
 1. Sample n females and n males alive at the output time.
-2. Simplify to those individuals, keeping the T1 founders so that
-   recapitation can start from them.
-3. Recapitate: the history before T1 is an ordinary autosomal coalescent.
-4. Overlay neutral mutations over the whole history (per-GENERATION rate).
-5. Write a VCF plus truth files: samples.tsv (name, sex) and regions.bed
-   (SLR / PAR, or AUTOSOME for null runs).
-
-Simplifying before recapitating means only the 4n sampled lineages are traced
-back past T1, which is where most of the time saving comes from.
+2. Simplify to those individuals, keeping the T0 founders as roots.
+3. Record which sampled males carry the inversion on their Y (the truth for
+   benchmarking), then remove the inversion marker, the only SLiM mutation.
+4. Recapitate: history before T0 (the SDR origin) is an ordinary autosomal
+   coalescent.
+5. Overlay neutral mutations over the whole history (per-GENERATION rate).
+6. Write the VCF plus truth files:
+     <prefix>.samples.tsv   sample, sex, inv_on_Y (males: 1/0; females: NA)
+     <prefix>.regions.bed   SDR, inversion (sex-linked region), recombining flanks
+     <prefix>.run.tsv       run metadata (generations since fixation, T1-to-fixation time, restarts)
 
 Requires: tskit, msprime >= 1.3, pyslim >= 1.1 (SLiM 5 support).
 
 Example:
-  python recap_sample_vcf.py --trees rep1_sexlinked_t500.trees --n 20 \
-      --mu 1.02e-8 --seed 1 --prefix rep1_sexlinked_t500
+  python 1c_recap_sample_vcf.py --trees rep1_inv_t1000.trees --n 20 \
+      --mu 1.02e-8 --seed 1 --prefix rep1_inv_t1000
 """
 import argparse
 
@@ -28,7 +29,7 @@ import tskit
 
 
 def user_md(ts, key):
-    """Read a value written by treeSeqOutput(metadata=...); Eidos values may come back as length-1 lists."""
+    """A value written by treeSeqOutput(metadata=...). Eidos values may come back as length-1 lists."""
     v = ts.metadata["SLiM"]["user_metadata"][key]
     return v[0] if isinstance(v, list) else v
 
@@ -43,18 +44,19 @@ def main():
     ap.add_argument("--Ne", type=float, default=None,
                     help="ancestral Ne for recapitation (default: N from the SLiM run)")
     ap.add_argument("--recomb", type=float, default=None,
-                    help="pre-T1 recombination rate (default: R from the SLiM run)")
+                    help="pre-T0 recombination rate (default: R from the SLiM run)")
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--contig", default="chr1")
     ap.add_argument("--prefix", required=True)
     args = ap.parse_args()
 
     ts = tskit.load(args.trees)
-    Ne = args.Ne if args.Ne is not None else float(user_md(ts, "N"))
-    recomb = args.recomb if args.recomb is not None else float(user_md(ts, "R"))
-    L = int(user_md(ts, "L"))
-    mid = int(user_md(ts, "MID"))
-    sexlinked = bool(user_md(ts, "SEXLINK"))
+    md = {k: user_md(ts, k) for k in ts.metadata["SLiM"]["user_metadata"]}
+    Ne = args.Ne if args.Ne is not None else float(md["N"])
+    recomb = args.recomb if args.recomb is not None else float(md["R"])
+    L, sdr = int(md["L"]), int(md["SDR_POS"])
+    inv_start, inv_end = int(md["INV_START"]), int(md["INV_END"])
+    inversion = bool(md["INVERSION"])
 
     rng = np.random.default_rng(args.seed)
 
@@ -67,21 +69,31 @@ def main():
         raise SystemExit(f"not enough individuals: {len(fem)} F, {len(mal)} M alive")
     keep = np.concatenate([rng.choice(fem, args.n, replace=False),
                            rng.choice(mal, args.n, replace=False)])
-    # node order within each individual: [maternal, paternal]; in males the paternal node is the Y
+    # Node order within each individual: [maternal, paternal]. In males the paternal node is the Y.
     nodes = np.concatenate([ts.individual(i).nodes for i in keep]).astype(np.int32)
 
-    # 2. Keep only lineages ancestral to the sample, plus the T1 founders (input roots)
+    # 2. Keep only lineages ancestral to the sample, plus the T0 founders
     ts = ts.simplify(samples=nodes, keep_input_roots=True)
 
-    # 3. Pre-T1 history: an ordinary autosomal coalescent
+    # 3. Truth: which sampled Ys carry the inversion marker (sample node order = nodes)
+    inv_on_y = np.zeros(2 * args.n, dtype=bool)
+    if inversion:
+        for var in ts.variants():
+            if int(var.site.position) == inv_start:
+                carries = var.genotypes != 0
+                inv_on_y = carries[1::2]          # paternal node of each individual
+                break
+    ts = ts.delete_sites(np.arange(ts.num_sites))  # drop the marker before overlaying mutations
+
+    # 4. History before the SDR arose: autosomal coalescent
     ts = pyslim.recapitate(ts, ancestral_Ne=Ne, recombination_rate=recomb,
                            random_seed=args.seed)
 
-    # 4. Neutral mutations over the whole history (no SLiM mutations exist: mu = 0)
+    # 5. Neutral mutations over the whole history
     ts = msprime.sim_mutations(ts, rate=args.mu, model=msprime.JC69(),
                                discrete_genome=True, random_seed=args.seed)
 
-    # 5. VCF: sample individuals in sampled order (n females, then n males)
+    # 6. Outputs. Sample individuals are in sampled order: n females, then n males.
     samp_inds = []
     for u in ts.samples():
         i = ts.node(u).individual
@@ -96,21 +108,35 @@ def main():
                      position_transform=lambda x: np.asarray(x, dtype=np.int64) + 1)
 
     with open(f"{args.prefix}.samples.tsv", "w") as f:
-        f.write("sample\tsex\n")
-        for nm in names:
-            f.write(f"{nm}\t{'F' if nm[0] == 'F' else 'M'}\n")
+        f.write("sample\tsex\tinv_on_Y\n")
+        for k, nm in enumerate(names):
+            if nm[0] == "F":
+                f.write(f"{nm}\tF\tNA\n")
+            else:
+                f.write(f"{nm}\tM\t{int(inv_on_y[k])}\n")
 
+    # BED is 0-based, half-open
     with open(f"{args.prefix}.regions.bed", "w") as f:
-        if sexlinked:
-            f.write(f"{args.contig}\t0\t{mid}\tSLR\n{args.contig}\t{mid}\t{L}\tPAR\n")
+        if inversion:
+            f.write(f"{args.contig}\t0\t{inv_start}\tRECOMBINING\n")
+            f.write(f"{args.contig}\t{inv_start}\t{inv_end + 1}\tINVERSION_SLR\n")
+            f.write(f"{args.contig}\t{inv_end + 1}\t{L}\tRECOMBINING\n")
         else:
-            f.write(f"{args.contig}\t0\t{L}\tAUTOSOME\n")
+            f.write(f"{args.contig}\t0\t{L}\tRECOMBINING\n")
+        f.write(f"{args.contig}\t{sdr}\t{sdr + 1}\tSDR\n")
+
+    with open(f"{args.prefix}.run.tsv", "w") as f:
+        keys = sorted(md)
+        f.write("\t".join(keys) + "\n" + "\t".join(str(md[k]) for k in keys) + "\n")
 
     print(f"{args.prefix}: sites={ts.num_sites} trees={ts.num_trees} "
-          f"sexlinked={sexlinked} t={user_md(ts, 'T_since_T1')}")
-    # Note: VCF genotypes are phased maternal|paternal, so in males the second
-    # allele is the Y. Strip the phase (e.g. bcftools +setGT -- -t a -n u)
-    # if the methods being benchmarked should not see it.
+          f"inversion={inversion} t_since_fixation={md['T_since_fixation']} "
+          f"fix_gens_after_T1={md['FIX_GENS_AFTER_T1']} "
+          f"sampled_Y_with_inv={int(inv_on_y[args.n:].sum())}/{args.n}")
+    if inversion and inv_on_y[args.n:].sum() != args.n:
+        raise SystemExit("ERROR: a sampled male lacks the inversion, but it should be fixed")
+    # VCF genotypes are phased maternal|paternal, so in males the second allele is
+    # the Y. Strip the phase (bcftools +setGT -- -t a -n u) if methods should not see it.
 
 
 if __name__ == "__main__":
