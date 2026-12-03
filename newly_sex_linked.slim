@@ -1,0 +1,165 @@
+// ============================================================
+// newly_sex_linked.slim   (SLiM 5.2; untested draft)
+//
+// One diploid type "A" chromosome of length L.
+//   [0, MID)  sex-linked region (SLR): from T1 on, no X-Y crossing over in males
+//   [MID, L)  PAR: recombines in both sexes
+// Females recombine along the whole chromosome. Recombination between X and Y
+// halts at the midpoint, as specified.
+//
+// Design (manual sections 16.10, 18.10, 26.2):
+//   - nonWF engine run with WF-like non-overlapping generations (as in 16.10)
+//   - inheritance scripted with addRecombinant(): the chromosome stays type "A",
+//     and the rules switch on at T1 = tick 1
+//   - no mutations in SLiM (mu = 0); history before T1 is added afterwards by
+//     recapitation (an ordinary autosomal coalescent, which is exactly the
+//     pre-T1 biology), and neutral mutations are overlaid afterwards
+//   - .trees output at several divergence times from one forward run
+//
+// Invariant: haplosome[0] comes from the mother and haplosome[1] from the
+// father, so in males haplosome[1] is the Y-bearing chromosome (no marker
+// mutation needed).
+//
+// -d parameters (all optional):
+//   N         diploid population size                          default 10000
+//   L         chromosome length (bp)                           default 1000000
+//   R         recombination rate per bp per generation         default 1e-8
+//   SEXLINK   T = SLR from T1 on; F = null (plain autosome)    default T
+//   Y_ORIGIN  "single":   every Y's SLR descends from one founder chromosome
+//                         (a neo-Y fusion or inversion that fixed at T1)
+//             "standing": every founder male's paternal chromosome becomes a Y
+//                         (recombination stops on standing variation)
+//                                                              default "single"
+//   T2S       generations after T1 at which to write .trees    default c(100, 1000, 10000)
+//   OUT       output prefix                                    default "run"
+//   SEED      random seed                                      default 1
+//
+// Example:
+//   slim -d N=5000 -d L=1000000 -d R=1e-8 -d SEXLINK=T -d "Y_ORIGIN='single'" \
+//        -d "T2S=c(50,500,5000)" -d "OUT='rep1'" -d SEED=1 newly_sex_linked.slim
+// ============================================================
+
+initialize() {
+    if (!exists("N"))        defineConstant("N", 10000);
+    if (!exists("L"))        defineConstant("L", 1000000);
+    if (!exists("R"))        defineConstant("R", 1e-8);
+    if (!exists("SEXLINK"))  defineConstant("SEXLINK", T);
+    if (!exists("Y_ORIGIN")) defineConstant("Y_ORIGIN", "single");
+    if (!exists("T2S"))      defineConstant("T2S", c(100, 1000, 10000));
+    if (!exists("OUT"))      defineConstant("OUT", "run");
+    if (!exists("SEED"))     defineConstant("SEED", 1);
+    if (Y_ORIGIN != "single" & Y_ORIGIN != "standing")
+        stop("Y_ORIGIN must be 'single' or 'standing'");
+    setSeed(asInteger(SEED));
+
+    defineConstant("LEN",  asInteger(L));
+    defineConstant("NPOP", asInteger(N));
+    defineConstant("MID",  asInteger(LEN / 2));          // SLR = [0, MID), PAR = [MID, LEN)
+    defineConstant("LAST", 1 + max(asInteger(T2S)));
+
+    // These must precede initializeChromosome() (manual 26.1.2)
+    initializeSLiMModelType("nonWF");
+    initializeSex();
+    initializeTreeSeq(timeUnit="generations");        // non-overlapping generations (18.10)
+
+    initializeMutationType("m1", 0.5, "f", 0.0);      // unused: mu = 0
+    initializeGenomicElementType("g1", m1, 1.0);
+
+    defineConstant("CHR", initializeChromosome(1, LEN, type="A", symbol="1"));
+    initializeGenomicElement(g1);
+    initializeMutationRate(0.0);
+    initializeRecombinationRate(R);
+
+    defineGlobal("Y0", NULL);
+}
+
+// ------------------------------------------------------------
+// T1: founders with empty haplosomes; their ancestry comes from recapitation
+// ------------------------------------------------------------
+1 late() {
+    sim.addSubpop("p1", NPOP);                        // sex ratio 0.5
+    if (SEXLINK & Y_ORIGIN == "single") {
+        males = p1.individuals[p1.individuals.sex == "M"];
+        defineGlobal("Y0", sample(males, 1).haplosomes[1]);
+    }
+}
+
+// ------------------------------------------------------------
+// "Big bang" reproduction: exactly NPOP offspring per generation with random
+// parents, as in a Wright-Fisher model (manual 15.3, 15.12, 16.10)
+// ------------------------------------------------------------
+reproduction() {
+    inds = p1.individuals;
+    moms = inds[inds.sex == "F"];
+    dads = inds[inds.sex == "M"];
+    if (size(moms) == 0 | size(dads) == 0)
+        stop("Population lost one sex at tick " + community.tick);
+
+    momDraw = sample(moms, NPOP, replace=T);
+    dadDraw = sample(dads, NPOP, replace=T);
+    firstGen = (community.tick == 2);
+
+    for (k in seqLen(NPOP)) {
+        mom = momDraw[k];
+        dad = dadDraw[k];
+
+        // Mother: ordinary meiosis along the whole chromosome, random initial strand
+        mh = mom.haplosomes;
+        if (runif(1) < 0.5) mh = mh[c(1, 0)];
+        mBreaks = CHR.drawBreakpoints(parent=mom);
+
+        // Father: dh[0] = from his mother (X), dh[1] = from his father (Y)
+        dh = dad.haplosomes;
+        dBreaks = CHR.drawBreakpoints(parent=dad);
+
+        if (!SEXLINK) {
+            // Null model: ordinary autosome; sex independent of genotype
+            if (runif(1) < 0.5) dh = dh[c(1, 0)];
+            sex = (runif(1) < 0.5) ? "M" else "F";
+        } else {
+            // No crossovers inside the SLR, so the initial copy strand supplies
+            // the whole SLR and therefore decides the offspring's sex
+            dBreaks = dBreaks[dBreaks >= MID];
+            sendY = (runif(1) < 0.5);
+            sex = sendY ? "M" else "F";
+            if (sendY) {
+                dh = dh[c(1, 0)];
+                if (firstGen & Y_ORIGIN == "single") {
+                    // neo-Y fixed at T1: SLR copied from the single founder Y,
+                    // PAR taken from one of this father's own chromosomes
+                    dh = c(Y0, dad.haplosomes[sample(0:1, 1)]);
+                    dBreaks = MID;
+                }
+            }
+        }
+
+        p1.addRecombinant(mh[0], mh[1], mBreaks, dh[0], dh[1], dBreaks,
+            sex=sex, parent1=mom, parent2=dad, randomizeStrands=F);
+    }
+    self.active = 0;
+}
+
+// Non-overlapping generations: parents die once their offspring exist
+2: early() {
+    sim.killIndividuals(p1.subsetIndividuals(minAge=1));
+}
+
+// ------------------------------------------------------------
+// Output at each requested divergence time (generations since T1)
+// ------------------------------------------------------------
+2: late() {
+    if (community.tick == 2)
+        defineGlobal("Y0", NULL);                     // founder Y no longer needed
+
+    t = community.tick - 1;
+    if (any(asInteger(T2S) == t)) {
+        f = OUT + (SEXLINK ? "_sexlinked" else "_null") + "_t" + t + ".trees";
+        md = Dictionary("N", NPOP, "L", LEN, "MID", MID, "R", R,
+                        "SEXLINK", SEXLINK, "Y_ORIGIN", Y_ORIGIN, "T_since_T1", t);
+        sim.treeSeqOutput(f, metadata=md);
+        catn("wrote " + f + " (" + sum(p1.individuals.sex == "M") + " males, " +
+             sum(p1.individuals.sex == "F") + " females)");
+    }
+    if (community.tick == LAST)
+        sim.simulationFinished();
+}
