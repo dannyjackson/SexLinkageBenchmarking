@@ -97,6 +97,12 @@ initialize() {
         stop("Inversion [" + INV_START + ", " + INV_END + "] must lie inside the chromosome");
 
     defineConstant("T1",   1 + asInteger(SDR_AGE));      // T0 = tick 1
+    // Latest tick the run can reach: fixation must happen within MAX_FIX_GENS of T1
+    // (restarts return to T1), and output runs to max(T2S) after that. SLiM ignores
+    // open-ended blocks ("2: late()") when deciding when to stop (manual 4.2.7), so
+    // an event ending at END_TICK is registered in 1 late(). Without it the run
+    // ends after tick 1. simulationFinished() normally ends the run earlier.
+    defineConstant("END_TICK", T1 + asInteger(MAX_FIX_GENS) + max(asInteger(T2S)) + 1);
     defineConstant("SAVE", OUT + "_T1_state_" + SEED + ".trees");
 
     // These must precede initializeChromosome() (manual 26.1.2)
@@ -138,6 +144,10 @@ function (logical)invOnY(object<Individual> males) {
 // ------------------------------------------------------------
 1 late() {
     sim.addSubpop("p1", NPOP);                    // sex ratio 0.5
+    // Keep the run going: SLiM does not count open-ended blocks (see END_TICK)
+    community.registerLateEvent(NULL, "{ stop('Reached END_TICK without finishing; check MAX_FIX_GENS / T2S'); }",
+        END_TICK, END_TICK);
+    catn("T0 = tick 1; inversion at T1 = tick " + T1 + "; END_TICK = " + END_TICK);
 }
 
 // ------------------------------------------------------------
@@ -201,6 +211,8 @@ reproduction() {
 // ------------------------------------------------------------
 2: late() {
     tick = community.tick;
+    if (tick % 1000 == 0)
+        catn("tick " + tick + " (T1 = " + T1 + ")");
 
     if (INVERSION & tick == T1) {
         sim.treeSeqOutput(SAVE);                  // state to return to if lost
