@@ -115,14 +115,20 @@ def main():
             else:
                 f.write(f"{nm}\tM\t{int(inv_on_y[k])}\n")
 
-    # BED is 0-based, half-open
+    # Truth regions (BED: 0-based, half-open):
+    #   OLD_SLR        stratum 1, non-recombining since T0
+    #   NEW_INVERSION  stratum 2, the newly sex-linked region (absent in null runs)
+    #   RECOMBINING    flanks (PAR)
+    #   SDR            the sex-determining position
+    old_start, old_end = int(md["OLD_START"]), int(md["OLD_END"])
     with open(f"{args.prefix}.regions.bed", "w") as f:
+        f.write(f"{args.contig}\t0\t{old_start}\tRECOMBINING\n")
+        f.write(f"{args.contig}\t{old_start}\t{old_end + 1}\tOLD_SLR\n")
         if inversion:
-            f.write(f"{args.contig}\t0\t{inv_start}\tRECOMBINING\n")
-            f.write(f"{args.contig}\t{inv_start}\t{inv_end + 1}\tINVERSION_SLR\n")
+            f.write(f"{args.contig}\t{inv_start}\t{inv_end + 1}\tNEW_INVERSION\n")
             f.write(f"{args.contig}\t{inv_end + 1}\t{L}\tRECOMBINING\n")
         else:
-            f.write(f"{args.contig}\t0\t{L}\tRECOMBINING\n")
+            f.write(f"{args.contig}\t{old_end + 1}\t{L}\tRECOMBINING\n")
         f.write(f"{args.contig}\t{sdr}\t{sdr + 1}\tSDR\n")
 
     with open(f"{args.prefix}.run.tsv", "w") as f:

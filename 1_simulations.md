@@ -1,4 +1,3 @@
-
 ## 1. Simulations
 
 ### Parameters
@@ -8,28 +7,38 @@ N=2000                       # diploid population size
 L=1000000                    # chromosome length (bp)
 R=1e-8                       # recombination rate per bp per generation
 SDR_FRAC=0.5                 # SDR position as a fraction of L
-INV_FRAC=0.25                # inversion length as a fraction of L (centred on the SDR)
+OLD_FRAC=0.25                # old non-recombining X-Y block (stratum 1), centred on the SDR
+INV_FRAC=0.25                # new inversion (stratum 2), adjacent to the old block
 INV_S=0.1                    # fertility advantage of males whose Y carries the inversion
 SDR_AGE=$((4*N))             # generations from SDR origin (T0) to the inversion (T1)
 T2S="c(0,100,1000,5000)"     # generations after FIXATION of the inversion at which to sample (0 allowed)
 MAX_FIX_GENS=$((20*N))       # generations after T1 allowed for fixation before restarting
 MU=1.02e-8                   # neutral mutation rate per bp per GENERATION
                              # (e.g. 2.04e-9 per year x 5-year generation time)
-NSAMP=20                     # individuals sampled PER SEX (VCF has 2*NSAMP samples)
+NSAMP=10                     # individuals sampled PER SEX (VCF has 2*NSAMP samples)
 NREPS=100
 ```
 **Cost.** Forward cost scales with `N × (SDR_AGE + time to fixation + max(T2S))`, and each offspring is made in a script loop. Time one replicate at the chosen `N` before submitting a batch. The neutral part of the model rescales: keep `N*R`, `N*MU`, `SDR_AGE/N`, `T2S/N` and `MAX_FIX_GENS/N` constant. Rescaling `N` also changes `N*INV_S`, so keep `INV_S` scaled with `N` too, so that the inversion sweeps over the same number of generations.
 
 **Choosing `INV_S`.** The inversion starts on a single Y and is conditioned on fixation, so with weak selection the run spends a long time restarting. `INV_S` also sets how fast the inverted Y sweeps (roughly `(2/INV_S)·ln(N)` generations). The sweep's footprint is still present at small `T2S`, so treat `INV_S` as a parameter to vary. The time from T1 to fixation is reported for every run.
 
-### 1a. Forward simulation: SDR, then a Y-linked inversion
+### 1a. Forward simulation: evolutionary strata
 `1a_newly_sex_linked.slim` writes one `.trees` file per value in `T2S`.
+
+| Time | What happens |
+|---|---|
+| **T0** (tick 1) | A male-determining locus (SDR) sits inside an old non-recombining X–Y block (`OLD_FRAC`, centred on the SDR; stratum 1). Offspring that inherit the father's SDR-bearing copy (the Y) are male. Males never cross over inside the old block; outside it, X and Y recombine freely. |
+| **T0 → T1** | `SDR_AGE` generations (default 4N). This is long enough that the start-up condition (every founder male's paternal copy is a Y) leaves no trace. The old block is a positive control with X–Y divergence of known age. |
+| **T1** | An inversion (`INV_FRAC`; stratum 2) arises on one Y, immediately adjacent to the old block. Carriers are heterozygous: they can't pass on a gamete with an odd number of crossovers inside it, but double crossovers (gene flux) still happen. A crossover at the junction with the old block counts as inside, so the new stratum stays with the Y. The inversion spreads through the fertility advantage `INV_S`. |
+| **T1 → TF** | If the inversion is lost, or hasn't fixed within `MAX_FIX_GENS`, the run returns to T1 and tries again. TF = every male carries the inversion. |
+| **TF + `T2S`** | A tree sequence is written. `T2S` counts generations since fixation; `T2S = 0` is the earliest point at which the new region could be detected. |
 ```
 cd ${PROJDIR}/output/trees
 
 REP=1
+
 slim -d N=${N} -d L=${L} -d R=${R} \
-     -d SDR_FRAC=${SDR_FRAC} -d INV_FRAC=${INV_FRAC} -d INV_S=${INV_S} \
+     -d SDR_FRAC=${SDR_FRAC} -d OLD_FRAC=${OLD_FRAC} -d INV_FRAC=${INV_FRAC} -d INV_S=${INV_S} \
      -d SDR_AGE=${SDR_AGE} -d "T2S=${T2S}" -d MAX_FIX_GENS=${MAX_FIX_GENS} \
      -d INVERSION=T -d "OUT='rep${REP}'" -d SEED=${REP} \
      ${SCRIPTDIR}/1a_newly_sex_linked.slim \
@@ -37,9 +46,9 @@ slim -d N=${N} -d L=${L} -d R=${R} \
 ```
 Output: `rep${REP}_inv_t${T}.trees`, where `T` is generations since fixation. The log reports when the inversion fixed (generations after T1) and how many restarts were needed.
 
-**Matched null.** The same model with the SDR but no inversion. Here `T2S` counts from T1, because nothing fixes:
+**Matched null.** The old block only: `INVERSION=F`, with `T2S` counting from T1 because nothing fixes.
 ```
-slim -d N=${N} -d L=${L} -d R=${R} -d SDR_FRAC=${SDR_FRAC} \
+slim -d N=${N} -d L=${L} -d R=${R} -d SDR_FRAC=${SDR_FRAC} -d OLD_FRAC=${OLD_FRAC} \
      -d SDR_AGE=${SDR_AGE} -d "T2S=${T2S}" \
      -d INVERSION=F -d "OUT='rep${REP}'" -d SEED=${REP} \
      ${SCRIPTDIR}/1a_newly_sex_linked.slim
@@ -87,7 +96,7 @@ Output per replicate and divergence time:
 |---|---|
 | `${BASE}.vcf` | `NSAMP` females (`F0001…`) then `NSAMP` males (`M0001…`) |
 | `${BASE}.samples.tsv` | sample, sex, `inv_on_Y` (1/0 for males) |
-| `${BASE}.regions.bed` | `INVERSION_SLR`, `RECOMBINING` flanks, `SDR` (0-based, half-open) |
+| `${BASE}.regions.bed` | truth (0-based, half-open): `OLD_SLR` (stratum 1), `NEW_INVERSION` (stratum 2; absent in nulls), `RECOMBINING` flanks, `SDR` |
 | `${BASE}.run.tsv` | run metadata, including `T_since_fixation`, `FIX_GENS_AFTER_T1` and `RESTARTS` |
 
 Because sampling happens only after fixation, every sampled male's Y carries the inversion (`inv_on_Y` = 1). 1c stops with an error if this is ever not the case.
@@ -96,6 +105,44 @@ Because sampling happens only after fixation, every sampled male's Y carries the
 ```
 bcftools +setGT ${BASE}.vcf -- -t a -n u > ${BASE}.unphased.vcf
 ```
+
+### 1d. Male–female F<sub>ST</sub> and heterozygosity by sex
+`1d_fst_het_by_sex.py` reads the `.vcf`, `.samples.tsv` and `.regions.bed` files sharing a prefix, from 1c or 1b. It computes, in non-overlapping windows:
+- **F<sub>ST</sub>:** Hudson's F<sub>ST</sub> between males and females (Bhatia et al. 2013), as a ratio of averages over biallelic sites. Sites with more than two alleles are skipped for F<sub>ST</sub> only.
+- **Heterozygosity:** per-individual heterozygosity (heterozygous genotypes per bp, so monomorphic sites count in the denominator), averaged within each sex, plus the male/female ratio.
+- **Test:** a two-sided Mann–Whitney U test of male vs female per-individual heterozygosity in each window, with Benjamini–Hochberg FDR correction across windows. The same test is also run on each truth region as a whole (the inversion vs the recombining flanks).
+
+Phase is ignored. Requires scipy, pandas and matplotlib (in `0a_environment.yml`).
+```
+cd ${PROJDIR}/output/vcf
+
+# one output
+python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefix rep1_inv_t100 --window 10000
+
+# all 1a/1c outputs
+for VCF in rep*_t*.vcf; do
+  python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefix ${VCF%.vcf} --window 10000
+done
+
+# 1b background
+cd ${PROJDIR}/output/null
+for VCF in null_rep*.vcf; do
+  python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefix ${VCF%.vcf} --window 10000
+done
+```
+Options: `--window` (bp, default 10000); `--alpha` (FDR threshold drawn on the plot, default 0.05); `--out` (output prefix, default `${BASE}.fst_het`).
+
+Output per prefix:
+
+| File | Contents |
+|---|---|
+| `${BASE}.fst_het.windows.tsv` | per window: sites, F<sub>ST</sub>, mean male and female het, M/F het ratio, p, q |
+| `${BASE}.fst_het.regions.tsv` | the same statistics per truth region |
+| `${BASE}.fst_het.pdf` / `.png` | three panels: F<sub>ST</sub>, het by sex, −log<sub>10</sub>(q); inversion shaded (old stratum darker), SDR dotted |
+
+**Notes.**
+- **Small samples cap significance.** With `NSAMP`=10 per sex, the smallest p a Mann–Whitney test can return is about 2e-4, so strongly differentiated windows all hit the same ceiling. Compare effect sizes (F<sub>ST</sub>, M/F het ratio) across divergence times, not q values.
+- **Short windows can be sparse.** At small `T2S`, a 10 kb window may contain only a few variable sites. Increase `--window` if the plots are noisy.
 
 ### Running at scale (SLURM)
 Run each replicate (1a then 1c) as one array task; `NREPS` tasks cover the batch. An example task body:
@@ -110,7 +157,7 @@ Run each replicate (1a then 1c) as one array task; `NREPS` tasks cover the batch
 REP=${SLURM_ARRAY_TASK_ID}
 cd ${PROJDIR}/output/trees
 slim -d N=${N} -d L=${L} -d R=${R} \
-     -d SDR_FRAC=${SDR_FRAC} -d INV_FRAC=${INV_FRAC} -d INV_S=${INV_S} \
+     -d SDR_FRAC=${SDR_FRAC} -d OLD_FRAC=${OLD_FRAC} -d INV_FRAC=${INV_FRAC} -d INV_S=${INV_S} \
      -d SDR_AGE=${SDR_AGE} -d "T2S=${T2S}" -d MAX_FIX_GENS=${MAX_FIX_GENS} \
      -d INVERSION=T -d "OUT='rep${REP}'" -d SEED=${REP} \
      ${SCRIPTDIR}/1a_newly_sex_linked.slim
@@ -123,10 +170,10 @@ done
 ```
 SLURM does not expand variables in `#SBATCH` lines, so write the log path out in full. Then export the parameters and submit:
 ```
-export PROJDIR SCRIPTDIR N L R SDR_FRAC INV_FRAC INV_S SDR_AGE T2S MAX_FIX_GENS MU NSAMP
+export PROJDIR SCRIPTDIR N L R SDR_FRAC OLD_FRAC INV_FRAC INV_S SDR_AGE T2S MAX_FIX_GENS MU NSAMP
 sbatch --export=ALL --array=1-${NREPS} <task script>
 ```
-<!-- TODO: save the task body as a stage-1 script (e.g. 1d_run_replicates.sh) once settled -->
+<!-- TODO: save the task body as a stage-1 script (e.g. 1e_run_replicates.sh) once settled -->
 
 ### Expected output layout
 ```
@@ -136,7 +183,9 @@ output/
 │            rep{R}_{inv|null}_t{T}.samples.tsv
 │            rep{R}_{inv|null}_t{T}.regions.bed                  truth
 │            rep{R}_{inv|null}_t{T}.run.tsv
+│            rep{R}_{inv|null}_t{T}.fst_het.{windows.tsv,regions.tsv,pdf,png}   (1d)
 ├── null/    null_rep{R}.vcf, .samples.tsv, .regions.bed         (1b)
+│            null_rep{R}.fst_het.{windows.tsv,regions.tsv,pdf,png}            (1d)
 └── logs/
 ```
 

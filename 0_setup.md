@@ -20,6 +20,9 @@ source myconda
 mamba env create -f ${SCRIPTDIR}/0a_environment.yml
 mamba activate sexlink
 
+# if any programs have been added to the yaml
+mamba env update -n sexlink -f ${SCRIPTDIR}/0a_environment.yml
+
 # check versions
 slim -version                  # expect SLiM 5.2
 python -c "import msprime, pyslim, tskit; print(msprime.__version__, pyslim.__version__, tskit.__version__)"

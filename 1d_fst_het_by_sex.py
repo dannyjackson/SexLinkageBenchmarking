@@ -5,7 +5,7 @@ Male-female FST and heterozygosity by sex along the chromosome, from 1c output.
 Inputs (written by 1c_recap_sample_vcf.py or 1b_null_msprime_vcf.py, same prefix):
   <prefix>.vcf           genotypes (phase is ignored)
   <prefix>.samples.tsv   sample, sex (F/M)
-  <prefix>.regions.bed   truth regions (INVERSION_SLR / RECOMBINING / SDR / AUTOSOME)
+  <prefix>.regions.bed   truth regions (OLD_SLR / NEW_INVERSION / RECOMBINING / SDR; AUTOSOME from 1b)
 
 Statistics, in non-overlapping windows of --window bp:
   FST     Hudson's estimator between males and females (Bhatia et al. 2013),
@@ -154,11 +154,13 @@ def plot(df, regions, out, title, alpha):
                            gridspec_kw=dict(height_ratios=[1, 1, 0.8]))
     x = df["mid"] / 1e6
 
-    inv = regions[regions["label"] == "INVERSION_SLR"]
+    shade = {"OLD_SLR": ("0.72", "old stratum (since T0)"),
+             "NEW_INVERSION": ("0.87", "new inversion (stratum 2)")}
+    inv = regions[regions["label"].isin(list(shade))]
     sdr = regions[regions["label"] == "SDR"]
     for a in ax:
         for r in inv.itertuples():
-            a.axvspan(r.start / 1e6, r.end / 1e6, color="0.85", zorder=0, lw=0)
+            a.axvspan(r.start / 1e6, r.end / 1e6, color=shade[r.label][0], zorder=0, lw=0)
         for r in sdr.itertuples():
             a.axvline(r.start / 1e6, color="0.4", ls=":", lw=1, zorder=1)
 
@@ -179,9 +181,11 @@ def plot(df, regions, out, title, alpha):
     ax[2].set_ylabel("het M vs F\n$-\\log_{10}(q)$")
     ax[2].set_xlabel("position (Mb)")
 
-    handles = [plt.Rectangle((0, 0), 1, 1, color="0.85", label="inversion (SLR)"),
-               plt.Line2D([], [], color="0.4", ls=":", label="SDR")]
-    if len(inv) or len(sdr):
+    handles = [plt.Rectangle((0, 0), 1, 1, color=shade[lab][0], label=shade[lab][1])
+               for lab in dict.fromkeys(inv["label"])]
+    if len(sdr):
+        handles.append(plt.Line2D([], [], color="0.4", ls=":", label="SDR"))
+    if handles:
         ax[0].legend(handles=handles, frameon=False, loc="upper right", fontsize=8)
     fig.suptitle(title)
     fig.tight_layout()

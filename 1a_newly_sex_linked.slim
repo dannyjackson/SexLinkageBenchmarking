@@ -1,73 +1,68 @@
 // ============================================================
-// 1a_newly_sex_linked.slim   (SLiM 5.2; untested draft)
+// 1a_newly_sex_linked.slim   (SLiM 5.2; draft)
 //
-// A Y-linked inversion captures the sex-determining region (SDR) and creates a
-// newly sex-linked region.
+// Evolutionary strata: a Y-linked inversion next to an old non-recombining X-Y
+// block creates a newly sex-linked region.
 //
-// Biology
-//   T0 = tick 1    The SDR arises. Sex is set by which paternal copy an offspring
-//                  receives at SDR_POS: the copy carrying the SDR (the Y) makes a
-//                  son. X and Y recombine freely everywhere, including right
-//                  next to the SDR.
-//   T0 .. T1       SDR_AGE generations. Long enough (default 4N) for the Y
-//                  lineages at the SDR to coalesce among themselves, so the
-//                  start-up artefact (every founder male's paternal copy is a
-//                  Y) is gone by T1. The SDR is then old, with the usual narrow
-//                  band of linkage around it.
-//   T1             An inversion covering INV_FRAC of the chromosome, centred on
-//                  the SDR, arises on ONE Y. Males carrying it are inversion
-//                  heterozygotes: an odd number of crossovers inside the
-//                  inversion is unbalanced, so their breakpoints are redrawn
-//                  until the count inside is even. Double crossovers (gene
-//                  flux) are still allowed, as in Wachala's XY-divergence
-//                  recombination() callback. Carriers have a fertility
-//                  advantage INV_S. If the inversion is lost, the run is reset
-//                  to T1 and the inversion is introduced again (conditioning on
-//                  establishment).
-//   TF             The inversion is FIXED: every Y carries it, so all males have
-//                  the same sex linkage. If it neither fixes nor is lost within
-//                  MAX_FIX_GENS generations of T1, the run is also restarted.
-//   T2 = TF + T2S  Tree sequences are written. T2S counts generations SINCE
-//                  FIXATION, so T2S = 0 samples the population at the moment of
-//                  fixation, the earliest point at which the sex-linked region
-//                  is shared by all males. For the null (INVERSION=F) T2S counts
-//                  from T1 instead.
+//   T0 (tick 1)  A male-determining locus (SDR) sits inside an old
+//                non-recombining X-Y block of OLD_FRAC x L, centred on the SDR
+//                (stratum 1). Offspring sex is set by which paternal copy they
+//                inherit at the SDR: the SDR-bearing copy is the Y. Males never
+//                cross over inside the old block; outside it, X and Y recombine
+//                freely.
+//   T0 -> T1     SDR_AGE generations (default 4N). This is long enough for the Y
+//                lineages to coalesce among themselves, so the start-up condition
+//                (every founder male's paternal copy is a Y) leaves no trace by
+//                T1. The old block's X-Y divergence reflects an age of SDR_AGE.
+//   T1           An inversion of INV_FRAC x L arises on ONE Y immediately
+//                adjacent to the old block, on the side away from the start of
+//                the chromosome (stratum 2). Carriers are always heterozygous. An
+//                odd number of crossovers inside the inversion gives an
+//                unbalanced gamete, so their breakpoints are redrawn until the
+//                count is even. Double crossovers (gene flux) are still allowed,
+//                following Wachala's XY-divergence recombination() callback. A
+//                crossover exactly at the junction with the old block counts as
+//                inside, so the new stratum cannot separate from the old one.
+//                Carriers have a fertility advantage INV_S.
+//   T1 -> TF     If the inversion is lost, or has not fixed within MAX_FIX_GENS of
+//                T1, the run is restored to T1 and the inversion is introduced
+//                again. TF = fixation: every male carries the inversion, so all
+//                males share the same sex linkage.
+//   TF + T2S     Tree sequences are written. T2S counts generations SINCE
+//                FIXATION (0 allowed). With INVERSION=F (null: old block only),
+//                T2S counts from T1.
 //
-// Design (SLiM 5.2 manual 16.10, 18.10, 26.2)
+// Design (SLiM 5.2 manual 4.2.7, 16.10, 18.10, 26.2)
 //   - The chromosome stays type "A"; inheritance is scripted with addRecombinant()
 //     in a nonWF model with WF-like non-overlapping generations.
-//   - There are real XX females and XY males. Females recombine along the whole
-//     chromosome and never carry the inversion, because it is captured with the
-//     SDR on the Y.
-//   - No neutral mutations in SLiM. History before T0 comes from recapitation
-//     (an ordinary autosomal coalescent); neutral mutations are overlaid
-//     afterwards (1c). The only SLiM mutation is the inversion marker (m3),
-//     which 1c removes before writing the VCF.
-//
-// Invariant: haplosome[0] (haploidGenome1) comes from the mother and haplosome[1]
-// (haploidGenome2) from the father. In males, haplosome[1] carries the SDR, so it
-// is the Y.
+//   - Invariant: haplosome[0] (haploidGenome1) comes from the mother and
+//     haplosome[1] (haploidGenome2) from the father. In males, haplosome[1] is the
+//     Y, so the SDR needs no marker.
+//   - The inversion is a marker mutation (m3), the only SLiM mutation; 1c removes
+//     it before writing the VCF.
+//   - No neutral mutations in SLiM. History before T0 comes from recapitation;
+//     neutral mutations are overlaid afterwards (1c).
 //
 // -d parameters (all optional):
-//   N          diploid population size                            default 2000
-//   L          chromosome length (bp)                             default 1000000
-//   R          recombination rate per bp per generation           default 1e-8
-//   SDR_FRAC   SDR position as a fraction of L                    default 0.5
-//   INV_FRAC   inversion length as a fraction of L                default 0.25
-//   INVERSION  T = inversion at T1; F = null (SDR only)           default T
-//   INV_S      fertility advantage of males carrying the inverted Y  default 0.1
-//   SDR_AGE    generations from SDR origin (T0) to T1             default 4*N
-//   T2S        generations after FIXATION of the inversion at which to write
-//              .trees (0 allowed); for INVERSION=F, after T1     default c(0, 100, 1000, 5000)
-//   MAX_FIX_GENS  generations after T1 allowed for fixation before restarting
-//                                                                default 20*N
-//   MAX_RESTARTS  attempts before giving up                      default 1000
-//   OUT        output prefix                                      default "run"
-//   SEED       random seed                                        default 1
+//   N            diploid population size                    default 2000
+//   L            chromosome length (bp)                     default 1000000
+//   R            recombination rate per bp per generation   default 1e-8
+//   SDR_FRAC     SDR position as a fraction of L            default 0.5
+//   OLD_FRAC     old non-recombining block (stratum 1)      default 0.25
+//   INV_FRAC     new inversion (stratum 2)                  default 0.25
+//   INVERSION    T = inversion at T1; F = null              default T
+//   INV_S        fertility advantage of inversion carriers  default 0.1
+//   SDR_AGE      generations from T0 to T1                  default 4*N
+//   T2S          generations after FIXATION to write .trees (0 allowed)
+//                                                           default c(0, 100, 1000, 5000)
+//   MAX_FIX_GENS generations after T1 allowed for fixation  default 20*N
+//   MAX_RESTARTS attempts before giving up                  default 1000
+//   OUT          output prefix                              default "run"
+//   SEED         random seed                                default 1
 //
 // Example:
-//   slim -d N=2000 -d L=1000000 -d R=1e-8 -d INV_S=0.1 \
-//        -d "T2S=c(0,100,1000,5000)" -d "OUT='rep1'" -d SEED=1 1a_newly_sex_linked.slim
+//   slim -d N=2000 -d INV_S=0.1 -d "T2S=c(0,100,1000)" \
+//        -d "OUT='rep1'" -d SEED=1 1a_newly_sex_linked.slim
 // ============================================================
 
 initialize() {
@@ -75,6 +70,7 @@ initialize() {
     if (!exists("L"))            defineConstant("L", 1000000);
     if (!exists("R"))            defineConstant("R", 1e-8);
     if (!exists("SDR_FRAC"))     defineConstant("SDR_FRAC", 0.5);
+    if (!exists("OLD_FRAC"))     defineConstant("OLD_FRAC", 0.25);
     if (!exists("INV_FRAC"))     defineConstant("INV_FRAC", 0.25);
     if (!exists("INVERSION"))    defineConstant("INVERSION", T);
     if (!exists("INV_S"))        defineConstant("INV_S", 0.1);
@@ -82,26 +78,26 @@ initialize() {
     if (!exists("T2S"))          defineConstant("T2S", c(0, 100, 1000, 5000));
     if (!exists("MAX_FIX_GENS")) defineConstant("MAX_FIX_GENS", 20 * asInteger(N));
     if (!exists("MAX_RESTARTS")) defineConstant("MAX_RESTARTS", 1000);
-    if (any(asInteger(T2S) < 0)) stop("T2S values must be >= 0");
     if (!exists("OUT"))          defineConstant("OUT", "run");
     if (!exists("SEED"))         defineConstant("SEED", 1);
+    if (any(asInteger(T2S) < 0)) stop("T2S values must be >= 0");
     setSeed(asInteger(SEED));
 
     defineConstant("NPOP",      asInteger(N));
     defineConstant("LEN",       asInteger(L));
     defineConstant("SDR_POS",   asInteger(round(SDR_FRAC * (LEN - 1))));
-    defineConstant("INV_LEN",   asInteger(round(INV_FRAC * LEN)));
-    defineConstant("INV_START", asInteger(SDR_POS - INV_LEN / 2));
-    defineConstant("INV_END",   INV_START + INV_LEN - 1);
-    if (INV_START < 1 | INV_END > LEN - 2)
-        stop("Inversion [" + INV_START + ", " + INV_END + "] must lie inside the chromosome");
+    oldLen = asInteger(round(OLD_FRAC * LEN));
+    defineConstant("OLD_START", asInteger(SDR_POS - oldLen / 2));
+    defineConstant("OLD_END",   OLD_START + oldLen - 1);
+    defineConstant("INV_START", OLD_END + 1);                  // adjacent to the old block
+    defineConstant("INV_END",   INV_START + asInteger(round(INV_FRAC * LEN)) - 1);
+    if (OLD_START < 1 | INV_END > LEN - 2)
+        stop("Old block [" + OLD_START + ", " + OLD_END + "] and inversion [" +
+             INV_START + ", " + INV_END + "] must lie inside the chromosome");
 
-    defineConstant("T1",   1 + asInteger(SDR_AGE));      // T0 = tick 1
-    // Latest tick the run can reach: fixation must happen within MAX_FIX_GENS of T1
-    // (restarts return to T1), and output runs to max(T2S) after that. SLiM ignores
-    // open-ended blocks ("2: late()") when deciding when to stop (manual 4.2.7), so
-    // an event ending at END_TICK is registered in 1 late(). Without it the run
-    // ends after tick 1. simulationFinished() normally ends the run earlier.
+    defineConstant("T1", 1 + asInteger(SDR_AGE));             // T0 = tick 1
+    // Latest tick the run can reach. SLiM ignores open-ended blocks when deciding
+    // when to stop (manual 4.2.7), so 1 late() registers an event ending here.
     defineConstant("END_TICK", T1 + asInteger(MAX_FIX_GENS) + max(asInteger(T2S)) + 1);
     defineConstant("SAVE", OUT + "_T1_state_" + SEED + ".trees");
 
@@ -110,8 +106,8 @@ initialize() {
     initializeSex();
     initializeTreeSeq(timeUnit="generations");
 
-    initializeMutationType("m1", 0.5, "f", 0.0);        // unused (mu = 0)
-    initializeMutationType("m3", 0.5, "f", 0.0);        // inversion marker on the Y
+    initializeMutationType("m1", 0.5, "f", 0.0);   // unused (mu = 0)
+    initializeMutationType("m3", 0.5, "f", 0.0);   // inversion marker
     m3.convertToSubstitution = F;
     m3.mutationStackPolicy = "f";
     initializeGenomicElementType("g1", m1, 1.0);
@@ -125,34 +121,32 @@ initialize() {
     defineGlobal("INV_FIXED_TICK", -1);
 }
 
+// ------------------------------------------------------------ helpers
+// Does each male's Y (haplosome[1]) carry the inversion?
+function (logical)invOnY(object<Individual> males) {
+    if (!INVERSION | size(males) == 0) return rep(F, size(males));
+    return males.haploidGenome2.containsMarkerMutation(m3, INV_START);
+}
+
 // Put the inversion on the Y of one randomly chosen male
 function (void)introduceInversion(void) {
     males = p1.individuals[p1.individuals.sex == "M"];
     sample(males, 1).haploidGenome2.addNewDrawnMutation(m3, INV_START);
 }
 
-// Does each male's Y carry the inversion?
-function (logical)invOnY(object<Individual> males) {
-    if (!INVERSION | size(males) == 0)
-        return rep(F, size(males));
-    return males.haploidGenome2.containsMarkerMutation(m3, INV_START);
-}
-
-// ------------------------------------------------------------
-// T0: founders. The SDR exists from here on: each founder male's paternal copy is
-// his Y. Ancestry before T0 comes from recapitation.
-// ------------------------------------------------------------
+// ------------------------------------------------------------ T0
 1 late() {
-    sim.addSubpop("p1", NPOP);                    // sex ratio 0.5
-    // Keep the run going: SLiM does not count open-ended blocks (see END_TICK)
-    community.registerLateEvent(NULL, "{ stop('Reached END_TICK without finishing; check MAX_FIX_GENS / T2S'); }",
+    sim.addSubpop("p1", NPOP);                     // sex ratio 0.5
+    community.registerLateEvent(NULL,
+        "{ stop('Reached END_TICK without finishing; check MAX_FIX_GENS / T2S'); }",
         END_TICK, END_TICK);
-    catn("T0 = tick 1; inversion at T1 = tick " + T1 + "; END_TICK = " + END_TICK);
+    catn("T0 = tick 1; T1 = tick " + T1 + "; END_TICK = " + END_TICK);
+    catn("SDR at " + SDR_POS + "; old block [" + OLD_START + ", " + OLD_END +
+         "]; inversion [" + INV_START + ", " + INV_END + "]");
 }
 
-// ------------------------------------------------------------
-// "Big bang" reproduction: NPOP offspring per generation (manual 16.10)
-// ------------------------------------------------------------
+// ------------------------------------------------------------ reproduction
+// "Big bang": NPOP offspring per generation (manual 16.10)
 reproduction() {
     inds = p1.individuals;
     moms = inds[inds.sex == "F"];
@@ -161,7 +155,7 @@ reproduction() {
         stop("Population lost one sex at tick " + community.tick);
 
     invY = invOnY(dads);
-    w = 1.0 + INV_S * asFloat(invY);              // fertility advantage of inverted Y
+    w = 1.0 + INV_S * asFloat(invY);              // fertility advantage of inversion carriers
 
     momIdx = sample(seqLen(size(moms)), NPOP, replace=T);
     dadIdx = sample(seqLen(size(dads)), NPOP, replace=T, weights=w);
@@ -176,18 +170,20 @@ reproduction() {
         if (runif(1) < 0.5) mh = mh[c(1, 0)];
         mBreaks = CHR.drawBreakpoints(parent=mom);
 
-        // Father: dh[0] = X (from his mother), dh[1] = Y (from his father; has the SDR)
+        // Father: dh[0] = X (from his mother), dh[1] = Y (from his father)
         dh = dad.haplosomes;
         startY = (runif(1) < 0.5);
         if (startY) dh = dh[c(1, 0)];
         dBreaks = CHR.drawBreakpoints(parent=dad);
 
         if (invY[di]) {
-            // Inversion heterozygote: an odd number of crossovers inside the inversion
-            // gives an unbalanced gamete. Redraw until the count inside is even.
-            while (sum((dBreaks > INV_START) & (dBreaks <= INV_END)) % 2 == 1)
+            // Inversion heterozygote: redraw until an even number of breakpoints fall
+            // inside [INV_START, INV_END]. The junction with the old block counts as inside.
+            while (sum((dBreaks >= INV_START) & (dBreaks <= INV_END)) % 2 == 1)
                 dBreaks = CHR.drawBreakpoints(parent=dad);
         }
+        // Old stratum: no X-Y crossing over at all
+        dBreaks = dBreaks[!((dBreaks > OLD_START) & (dBreaks <= OLD_END))];
 
         // Sex = which paternal copy ends up at the SDR. A breakpoint at b means
         // positions >= b come from the other strand.
@@ -206,39 +202,33 @@ reproduction() {
     sim.killIndividuals(p1.subsetIndividuals(minAge=1));
 }
 
-// ------------------------------------------------------------
-// T1: inversion; then restart on loss, detect fixation (TF), write output at TF + T2S
-// ------------------------------------------------------------
+// ------------------------------------------------------------ T1, fixation, output
 2: late() {
     tick = community.tick;
     if (tick % 1000 == 0)
         catn("tick " + tick + " (T1 = " + T1 + ")");
 
     if (INVERSION & tick == T1) {
-        sim.treeSeqOutput(SAVE);                  // state to return to if lost
+        sim.treeSeqOutput(SAVE);                   // state to return to if lost
         introduceInversion();
-        catn("T1 = tick " + T1 + ": inversion [" + INV_START + ", " + INV_END +
-             "] introduced on one Y (SDR at " + SDR_POS + ")");
+        catn("T1 = tick " + T1 + ": inversion introduced on one Y");
     }
-    else if (INVERSION & tick > T1 & size(sim.mutationsOfType(m3)) == 0) {
+    else if (INVERSION & tick > T1 & INV_FIXED_TICK < 0 & size(sim.mutationsOfType(m3)) == 0) {
         defineGlobal("RESTARTS", RESTARTS + 1);
         if (RESTARTS > MAX_RESTARTS)
             stop("Inversion lost " + RESTARTS + " times; increase INV_S or MAX_RESTARTS");
-        sim.readFromPopulationFile(SAVE);         // tick returns to T1
+        sim.readFromPopulationFile(SAVE);          // tick returns to T1
         introduceInversion();
-        defineGlobal("INV_FIXED_TICK", -1);
     }
     else if (INVERSION & tick > T1 & INV_FIXED_TICK < 0) {
         males = p1.individuals[p1.individuals.sex == "M"];
         if (all(invOnY(males))) {
-            // Fixed: every Y now carries the inversion. This is TF.
-            defineGlobal("INV_FIXED_TICK", tick);
-            if (fileExists(SAVE)) deleteFile(SAVE);   // no more restarts needed
-            catn("inversion fixed on all Ys at T1+" + (tick - T1) +
+            defineGlobal("INV_FIXED_TICK", tick);  // TF
+            if (fileExists(SAVE)) deleteFile(SAVE);
+            catn("inversion fixed in all males at T1+" + (tick - T1) +
                  " (tick " + tick + ") after " + RESTARTS + " restart(s)");
         }
         else if (tick - T1 >= MAX_FIX_GENS) {
-            // Neither lost nor fixed in time: treat like a loss and retry
             defineGlobal("RESTARTS", RESTARTS + 1);
             if (RESTARTS > MAX_RESTARTS)
                 stop("Inversion failed to fix " + RESTARTS + " times; increase INV_S, MAX_FIX_GENS or MAX_RESTARTS");
@@ -247,13 +237,14 @@ reproduction() {
         }
     }
 
-    // Reference time for T2S: fixation of the inversion (TF), or T1 for the null
+    // Reference time for T2S: fixation (TF), or T1 for the null
     ref = INVERSION ? INV_FIXED_TICK else T1;
-    if (ref > 0 & community.tick >= ref) {
-        t = community.tick - ref;                 // generations since fixation (or since T1 for the null)
+    if (ref > 0 & tick >= ref) {
+        t = tick - ref;
         if (any(asInteger(T2S) == t)) {
             f = OUT + (INVERSION ? "_inv" else "_null") + "_t" + t + ".trees";
             md = Dictionary("N", NPOP, "L", LEN, "R", R, "SDR_POS", SDR_POS,
+                            "OLD_START", OLD_START, "OLD_END", OLD_END,
                             "INV_START", INV_START, "INV_END", INV_END,
                             "INVERSION", INVERSION, "INV_S", INV_S, "SDR_AGE", SDR_AGE,
                             "T_since_fixation", t,
