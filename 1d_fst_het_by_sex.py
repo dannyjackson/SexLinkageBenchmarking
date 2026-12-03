@@ -38,6 +38,20 @@ Outputs, in --outdir (e.g. ${PROJDIR}/output/plots):
                        -log10(q) of the het test (group mean). The old stratum and
                        the new inversion are shaded; the SDR is dotted.
 
+  <name>.summary.pdf / .png
+                       sensitivity summary: region-level FST and male - female
+                       heterozygosity against time since fixation, one line per
+                       region (new inversion, old stratum, PAR flanks). Points are
+                       replicates, bars are mean +/- SE, and dotted lines are the
+                       95th percentile of the null datasets for that region.
+                       Regions are taken from the first dataset with a new
+                       inversion and applied to every dataset, so nulls are
+                       measured over the same coordinates.
+  <name>.summary.tsv   per group and region: n, mean and SE of FST and of male -
+                       female het, the null 95th percentile, and power (the
+                       fraction of replicates above it)
+  <name>.summary_per_dataset.tsv   the region values for every dataset
+
 Multiallelic sites (rare with JC69 mutations) are skipped for FST, but still
 count toward heterozygosity.
 
@@ -198,7 +212,9 @@ def analyse(prefix, wsize):
     win.insert(3, "chrom", contig)
     return dict(prefix=base, group=group, key=key, is_null=is_null,
                 win=win, reg=reg, regions=regions, n_m=int(is_male.sum()),
-                n_f=int((~is_male).sum()), length=length)
+                n_f=int((~is_male).sum()), length=length,
+                rep=int(rep.group(1)) if rep else np.nan,
+                arrays=(pos, num, den, het, is_male))
 
 
 # ---------------------------------------------------------------- plot
@@ -281,6 +297,117 @@ def plot(results, out, alpha, wsize):
     plt.close(fig)
 
 
+
+# ---------------------------------------------------------------- sensitivity summary
+REGION_COL = {"NEW_INVERSION": "#d95f02", "OLD_SLR": "0.15", "PAR (flanks)": "#1f78b4"}
+
+
+def fixed_intervals(results):
+    """Truth intervals taken from the first dataset with a new inversion. They are
+    applied to EVERY dataset, so nulls are measured over the same coordinates."""
+    src = next((r for r in results if (r["regions"]["label"] == "NEW_INVERSION").any()),
+               results[0])
+    reg = src["regions"]
+    iv = []
+    for r in reg.itertuples():
+        if r.label in ("OLD_SLR", "NEW_INVERSION"):
+            iv.append((r.label, r.start, r.end))
+        elif r.label in ("RECOMBINING", "AUTOSOME"):
+            iv.append(("PAR (flanks)", r.start, r.end))
+    return iv
+
+
+def summary_stats(results, intervals):
+    """Region-level FST and male - female het for every dataset, over fixed intervals."""
+    rows = []
+    for res in results:
+        pos, num, den, het, is_male = res["arrays"]
+        for label in dict.fromkeys(l for l, _, _ in intervals):
+            sel = np.zeros(len(pos), dtype=bool)
+            span = 0
+            for l, a, b in intervals:
+                if l == label:
+                    sel |= (pos >= a) & (pos < b)
+                    span += b - a
+            sd = np.nansum(den[sel])
+            h = het[sel].sum(axis=0) / span
+            rows.append(dict(prefix=res["prefix"], group=res["group"], key=res["key"],
+                             is_null=res["is_null"], replicate=res["rep"], region=label,
+                             fst=np.nansum(num[sel]) / sd if sd > 0 else np.nan,
+                             dhet_per_kb=(h[is_male].mean() - h[~is_male].mean()) * 1e3))
+    return pd.DataFrame(rows)
+
+
+def summarise(per):
+    """Mean, SE and n per group and region. Where nulls exist, also the fraction of
+    replicates above the 95th percentile of the pooled nulls for the same region
+    (power at a 5% false-positive rate)."""
+    out = []
+    nulls = per[per["is_null"]]
+    for (g, region), d in per.groupby(["group", "region"], sort=False):
+        row = dict(group=g, key=d["key"].iloc[0], is_null=d["is_null"].iloc[0],
+                   region=region, n=len(d))
+        for stat in ("fst", "dhet_per_kb"):
+            v = d[stat].dropna()
+            row[f"{stat}_mean"] = v.mean()
+            row[f"{stat}_se"] = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan
+            nv = nulls.loc[nulls["region"] == region, stat].dropna()
+            if len(nv) and not row["is_null"]:
+                thr = np.quantile(nv, 0.95)
+                row[f"{stat}_null95"] = thr
+                row[f"{stat}_power"] = (v > thr).mean()
+            else:
+                row[f"{stat}_null95"] = np.nan
+                row[f"{stat}_power"] = np.nan
+        out.append(row)
+    return pd.DataFrame(out)
+
+
+def plot_summary(per, summ, out):
+    groups = (summ[["group", "key", "is_null"]].drop_duplicates()
+              .sort_values(["is_null", "key"], ascending=[False, True]))
+    order = list(groups["group"])
+    xpos = {g: i for i, g in enumerate(order)}
+    regions = [r for r in REGION_COL if r in set(per["region"])]
+    offs = dict(zip(regions, np.linspace(-0.18, 0.18, len(regions))))
+    rng = np.random.default_rng(0)
+
+    fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
+    stats = [("fst", "region $F_{ST}$ (males vs females)"),
+             ("dhet_per_kb", "male $-$ female heterozygosity (per kb)")]
+    for a, (stat, lab) in zip(ax, stats):
+        n_null = int(groups["is_null"].sum())
+        if n_null:
+            a.axvspan(-0.5, n_null - 0.5, color="0.93", zorder=0, lw=0)
+        for region in regions:
+            c = REGION_COL[region]
+            d = per[per["region"] == region]
+            x = d["group"].map(xpos) + offs[region]
+            a.scatter(x + rng.uniform(-0.04, 0.04, len(d)), d[stat], s=10, color=c,
+                      alpha=0.35, lw=0, zorder=2)
+            m = summ[summ["region"] == region].set_index("group").reindex(order)
+            xm = np.arange(len(order)) + offs[region]
+            a.errorbar(xm, m[f"{stat}_mean"], yerr=m[f"{stat}_se"], color=c, lw=1.6,
+                       marker="o", ms=5, capsize=3, zorder=3, label=region)
+            # null 95th percentile for this region: the detection threshold
+            thr = m[f"{stat}_null95"].dropna()
+            if len(thr):
+                a.axhline(thr.iloc[0], color=c, ls=":", lw=1, zorder=1)
+        a.axhline(0, color="0.6", lw=0.6, zorder=1)
+        a.set_xticks(range(len(order)))
+        a.set_xticklabels(order, rotation=30, ha="right")
+        a.set_xlabel("generations since fixation of the inversion")
+        a.set_ylabel(lab)
+    h, l = ax[0].get_legend_handles_labels()
+    fig.legend(h, l, frameon=False, fontsize=9, loc="lower center", ncol=len(l),
+               bbox_to_anchor=(0.5, -0.04))
+    fig.suptitle("Sensitivity by region: points = replicates; bars = mean $\\pm$ SE; "
+                 "dotted = 95th percentile of nulls (same coordinates)", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(f"{out}.pdf", bbox_inches="tight")
+    fig.savefig(f"{out}.png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -313,11 +440,28 @@ def main():
     reg.to_csv(f"{out}.regions.tsv", sep="\t", index=False, float_format="%.6g")
     plot(results, out, args.alpha, args.window)
 
+    # sensitivity summary (separate figure)
+    per = summary_stats(results, fixed_intervals(results))
+    summ = summarise(per)
+    per.drop(columns=["key"]).to_csv(f"{out}.summary_per_dataset.tsv", sep="\t",
+                                      index=False, float_format="%.6g")
+    summ.drop(columns=["key"]).to_csv(f"{out}.summary.tsv", sep="\t", index=False,
+                                       float_format="%.6g")
+    plot_summary(per, summ, f"{out}.summary")
+    n_null = per.loc[per["is_null"], "prefix"].nunique()
+    if 0 < n_null < 20:
+        print(f"WARNING: only {n_null} null dataset(s); the null 95th percentile and power "
+              "are unreliable below ~20 nulls")
+
     summary = (reg.groupby(["group", "label"], sort=False)
                   [["fst", "het_male", "het_female", "het_ratio_m_f"]].mean())
     pd.set_option("display.width", 140)
     print(summary.to_string(float_format=lambda v: f"{v:.4g}"))
-    print(f"\nwrote {out}.windows.tsv, {out}.regions.tsv, {out}.pdf, {out}.png")
+    cols = ["group", "region", "n", "fst_mean", "fst_power", "dhet_per_kb_mean", "dhet_per_kb_power"]
+    print("\nsensitivity summary (power = fraction of replicates above the null 95th percentile):")
+    print(summ[cols].to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+    print(f"\nwrote {out}.windows.tsv, {out}.regions.tsv, {out}.pdf/.png, "
+          f"{out}.summary.tsv, {out}.summary_per_dataset.tsv, {out}.summary.pdf/.png")
 
 
 if __name__ == "__main__":
