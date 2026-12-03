@@ -9,4 +9,7 @@ dependencies:
   - tskit
   - pyslim>=1.1
   - numpy
+  - scipy>=1.11
+  - pandas
+  - matplotlib
   - bcftools
