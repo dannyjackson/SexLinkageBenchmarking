@@ -107,73 +107,90 @@ bcftools +setGT ${BASE}.vcf -- -t a -n u > ${BASE}.unphased.vcf
 ```
 
 ### 1d. Male–female F<sub>ST</sub> and heterozygosity by sex
-`1d_fst_het_by_sex.py` reads the `.vcf`, `.samples.tsv` and `.regions.bed` files sharing a prefix, from 1c or 1b. It computes, in non-overlapping windows:
+`1d_fst_het_by_sex.py` takes any number of 1c (or 1b) outputs and plots them together on shared axes, writing to the `plots` directory. For each dataset it reads `.vcf`, `.samples.tsv`, `.regions.bed` and, if present, `.run.tsv`, and computes in non-overlapping windows:
 - **F<sub>ST</sub>:** Hudson's F<sub>ST</sub> between males and females (Bhatia et al. 2013), as a ratio of averages over biallelic sites. Sites with more than two alleles are skipped for F<sub>ST</sub> only.
-- **Heterozygosity:** per-individual heterozygosity (heterozygous genotypes per bp, so monomorphic sites count in the denominator), averaged within each sex, plus the male/female ratio.
-- **Test:** a two-sided Mann–Whitney U test of male vs female per-individual heterozygosity in each window, with Benjamini–Hochberg FDR correction across windows. The same test is also run on each truth region as a whole (the inversion vs the recombining flanks).
+- **Heterozygosity:** per-individual heterozygosity (heterozygous genotypes per bp), averaged within each sex.
+- **Test:** a two-sided Mann–Whitney U test of male vs female per-individual heterozygosity in each window, with Benjamini–Hochberg FDR correction across windows. The same test is also run on each truth region as a whole.
 
-Phase is ignored. Requires scipy, pandas and matplotlib (in `0a_environment.yml`).
+**Grouping and colours.** Datasets are grouped by `T_since_fixation` from `.run.tsv`:
+- `t = 0`, `t = 100`, … are shades of red: light for recent fixation, dark for older.
+- Null runs (`null t = …` from `INVERSION=F`, and `1b null`) are black dashed lines.
+- Within a group, each replicate is a thin line and the group mean a thick line.
+
+Phase is ignored.
 ```
 cd ${PROJDIR}/output/vcf
 
-# one output
-python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefix rep1_inv_t100 --window 10000
+# all divergence times of replicate 1, plus its matched null
+python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefixes rep1_inv_t*.vcf \
+    --outdir ${PROJDIR}/output/plots --name rep1 --window 10000
 
-# all 1a/1c outputs
-for VCF in rep*_t*.vcf; do
-  python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefix ${VCF%.vcf} --window 10000
-done
+# every replicate, every time since fixation
+python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefixes rep*_inv_t*.vcf \
+    --outdir ${PROJDIR}/output/plots --name all_inv --window 10000
 
-# 1b background
-cd ${PROJDIR}/output/null
-for VCF in null_rep*.vcf; do
-  python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefix ${VCF%.vcf} --window 10000
-done
+# sensitivity across times, against matched nulls (needs ~20+ null datasets)
+python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefixes rep*_inv_t*.vcf rep*_null_t*.vcf \
+    --outdir ${PROJDIR}/output/plots --name sensitivity --window 10000
+
+# add the 1b background
+python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefixes rep*_inv_t*.vcf ${PROJDIR}/output/null/null_rep*.vcf \
+    --outdir ${PROJDIR}/output/plots --name all_inv_vs_1b --window 10000
 ```
-Options: `--window` (bp, default 10000); `--alpha` (FDR threshold drawn on the plot, default 0.05); `--out` (output prefix, default `${BASE}.fst_het`).
+Options:
+- `--prefixes`: prefixes or `.vcf` paths; shell globs are fine.
+- `--outdir`: where to write.
+- `--name`: file stem (default `fst_het`).
+- `--window`: window size in bp (default 10000).
+- `--alpha`: FDR threshold drawn on the plot (default 0.05).
 
-Output per prefix:
+Output in `${PROJDIR}/output/plots/`:
 
 | File | Contents |
 |---|---|
-| `${BASE}.fst_het.windows.tsv` | per window: sites, F<sub>ST</sub>, mean male and female het, M/F het ratio, p, q |
-| `${BASE}.fst_het.regions.tsv` | the same statistics per truth region |
-| `${BASE}.fst_het.pdf` / `.png` | three panels: F<sub>ST</sub>, het by sex, −log<sub>10</sub>(q); inversion shaded (old stratum darker), SDR dotted |
+| `${NAME}.windows.tsv` | every window of every dataset: prefix, group, replicate, sites, F<sub>ST</sub>, male and female het, M/F het ratio, p, q |
+| `${NAME}.regions.tsv` | the same statistics per truth region (old stratum, new inversion, flanks) for every dataset |
+| `${NAME}.pdf` / `.png` | four panels on a shared x axis: F<sub>ST</sub>; male het; female het (same y scale as male); mean −log<sub>10</sub>(q). Strata are marked by thin boundary lines and a strip along the top of each panel (dark = old stratum, light = new inversion); the SDR is dotted. |
+
+| `${NAME}.summary.pdf` / `.png` | **sensitivity summary**: region-level F<sub>ST</sub> (left) and male − female heterozygosity (right) against time since fixation, one line per region (new inversion, old stratum, PAR flanks). Points are replicates, bars are mean ± SE, and dotted lines are the 95th percentile of the null datasets for that region. Nulls are on the left, shaded. |
+| `${NAME}.summary.tsv` | per group × region: n, mean and SE of F<sub>ST</sub> and of male − female het, the null 95th percentile, and **power** (the fraction of replicates above it; the false-positive rate is 5% by construction) |
+| `${NAME}.summary_per_dataset.tsv` | region F<sub>ST</sub> and male − female het for every dataset |
+
+For the summary, region coordinates are taken from the first dataset with a new inversion and applied to every dataset. Null runs are therefore measured over exactly the interval where the inversion would be, which makes them the right comparison for power. Include at least ~20 null datasets (`INVERSION=F` runs and/or 1b) so the 95th percentile is stable; the script warns if there are fewer. The script also prints the mean region statistics and power per group.
 
 **Notes.**
-- **Small samples cap significance.** With `NSAMP`=10 per sex, the smallest p a Mann–Whitney test can return is about 2e-4, so strongly differentiated windows all hit the same ceiling. Compare effect sizes (F<sub>ST</sub>, M/F het ratio) across divergence times, not q values.
+- **Small samples cap significance.** With `NSAMP`=10 per sex, the smallest p a Mann–Whitney test can return is about 2e-4, so strongly differentiated windows all hit the same ceiling. Compare effect sizes (F<sub>ST</sub>, M/F het ratio) across times, not q values.
 - **Short windows can be sparse.** At small `T2S`, a 10 kb window may contain only a few variable sites. Increase `--window` if the plots are noisy.
+- **Datasets must match.** All datasets in one plot must share the chromosome length. Shading is taken from the first dataset, and the script warns if inversion coordinates differ.
 
-### Running at scale (SLURM)
-Run each replicate (1a then 1c) as one array task; `NREPS` tasks cover the batch. An example task body:
-```
-#!/bin/bash
-#SBATCH --job-name=sexlink_sim
-#SBATCH --output=/path/to/sex_linkage_benchmarking/output/logs/%x_%A_%a.out
-#SBATCH --time=24:00:00
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
+### 1e. Running replicates at scale (SLURM)
+`1e_run_replicates.sh` submits itself as a SLURM array. Each array task is one replicate, and runs:
+1. 1a with the inversion, then 1c → `rep{R}_inv_t{T}.*`;
+2. 1a without the inversion (the matched null, old block only), then 1c → `rep{R}_null_t{T}.*`.
 
-REP=${SLURM_ARRAY_TASK_ID}
-cd ${PROJDIR}/output/trees
-slim -d N=${N} -d L=${L} -d R=${R} \
-     -d SDR_FRAC=${SDR_FRAC} -d OLD_FRAC=${OLD_FRAC} -d INV_FRAC=${INV_FRAC} -d INV_S=${INV_S} \
-     -d SDR_AGE=${SDR_AGE} -d "T2S=${T2S}" -d MAX_FIX_GENS=${MAX_FIX_GENS} \
-     -d INVERSION=T -d "OUT='rep${REP}'" -d SEED=${REP} \
-     ${SCRIPTDIR}/1a_newly_sex_linked.slim
+The null uses the same seed as its replicate, so the two share an identical history up to T1 (a paired null). Logs go to `${PROJDIR}/output/logs/sexlink_sim_<jobid>_<task>.out`.
 
-for TREES in rep${REP}_inv_t*.trees; do
-  BASE=$(basename ${TREES} .trees)
-  python ${SCRIPTDIR}/1c_recap_sample_vcf.py --trees ${TREES} --n ${NSAMP} \
-      --mu ${MU} --seed ${REP} --prefix ${PROJDIR}/output/vcf/${BASE}
-done
+Parameters default to the values in the Parameters block above. Override them in the environment or in a params file, for example:
 ```
-SLURM does not expand variables in `#SBATCH` lines, so write the log path out in full. Then export the parameters and submit:
+cat > ${PROJDIR}/params_batch1.sh <<'EOF'
+PROJDIR=/data/Wilson_Lab/projects/sex_linkage_benchmarking
+SCRIPTDIR=${PROJDIR}/scripts/SexLinkageBenchmarking
+N=2000
+INV_S=0.1
+T2S="c(0,100,1000,5000)"
+NSAMP=10
+NREPS=100
+EOF
+
+bash ${SCRIPTDIR}/1e_run_replicates.sh ${PROJDIR}/params_batch1.sh
 ```
-export PROJDIR SCRIPTDIR N L R SDR_FRAC OLD_FRAC INV_FRAC INV_S SDR_AGE T2S MAX_FIX_GENS MU NSAMP
-sbatch --export=ALL --array=1-${NREPS} <task script>
-```
-<!-- TODO: save the task body as a stage-1 script (e.g. 1e_run_replicates.sh) once settled -->
+Extra options:
+- `FIRST_REP`: first replicate number, e.g. `101` to add a second batch.
+- `RUN_NULL=F`: skip the null.
+- `MAX_RUNNING`: maximum number of simultaneous tasks, e.g. `50`.
+- `CONDA_SETUP`: how to activate the environment inside a task (default `source myconda && mamba activate sexlink`).
+
+Resources (`--time=24:00:00`, `--mem=4G`, 1 CPU) are set in the `#SBATCH` lines at the top of the script. Override them at submission if needed, e.g. by editing those lines, after timing one replicate.
 
 ### Expected output layout
 ```
@@ -183,9 +200,9 @@ output/
 │            rep{R}_{inv|null}_t{T}.samples.tsv
 │            rep{R}_{inv|null}_t{T}.regions.bed                  truth
 │            rep{R}_{inv|null}_t{T}.run.tsv
-│            rep{R}_{inv|null}_t{T}.fst_het.{windows.tsv,regions.tsv,pdf,png}   (1d)
 ├── null/    null_rep{R}.vcf, .samples.tsv, .regions.bed         (1b)
-│            null_rep{R}.fst_het.{windows.tsv,regions.tsv,pdf,png}            (1d)
+├── plots/   {NAME}.windows.tsv, .regions.tsv, .pdf, .png         (1d)
+│            {NAME}.summary.tsv, .summary_per_dataset.tsv, .summary.pdf/.png
 └── logs/
 ```
 

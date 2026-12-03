@@ -27,16 +27,18 @@ Grouping and colours
     "t = <T>"        1c output with the inversion (T = generations since fixation)
     "null t = <T>"   1c output with INVERSION=F
     "1b null"        1b output (no run.tsv)
-  Groups with an inversion are coloured along a sequential scale ordered by T;
-  nulls are grey. When a group has several replicates, each replicate is drawn
+  Groups with an inversion are shades of red, light for recent fixation and
+  dark for old; nulls are black dashed lines. When a group has several replicates, each replicate is drawn
   as a thin line and the group mean as a thick line.
 
 Outputs, in --outdir (e.g. ${PROJDIR}/output/plots):
   <name>.windows.tsv   every window of every prefix, with prefix and group columns
   <name>.regions.tsv   whole-region statistics for every prefix
   <name>.pdf / .png    four panels on shared x axes: FST; male het; female het;
-                       -log10(q) of the het test (group mean). The old stratum and
-                       the new inversion are shaded; the SDR is dotted.
+                       -log10(q) of the het test (group mean). Strata are marked by
+                       thin boundary lines and a strip along the top of each
+                       panel (dark = old stratum, light = new inversion); the
+                       SDR is dotted.
 
   <name>.summary.pdf / .png
                        sensitivity summary: region-level FST and male - female
@@ -218,8 +220,10 @@ def analyse(prefix, wsize):
 
 
 # ---------------------------------------------------------------- plot
-SHADE = {"OLD_SLR": ("0.72", "old stratum (since T0)"),
-         "NEW_INVERSION": ("0.88", "new inversion (stratum 2)")}
+# Strata are marked by thin boundary lines and a narrow strip along the top of
+# each panel, so they don't sit behind the data.
+SHADE = {"OLD_SLR": ("0.35", "old stratum (since T0)"),
+         "NEW_INVERSION": ("0.75", "new inversion (stratum 2)")}
 
 
 def group_colours(results):
@@ -228,10 +232,11 @@ def group_colours(results):
         groups.setdefault(r["group"], (r["is_null"], r["key"]))
     inv = sorted([g for g, (n, _) in groups.items() if not n], key=lambda g: groups[g][1])
     nul = sorted([g for g, (n, _) in groups.items() if n], key=lambda g: groups[g][1])
-    cmap = plt.get_cmap("viridis")
-    col = {g: cmap(0.9 * i / max(1, len(inv) - 1)) for i, g in enumerate(inv)}
-    greys = np.linspace(0.35, 0.65, max(1, len(nul)))
-    col.update({g: str(round(greys[i], 2)) for i, g in enumerate(nul)})
+    # one sequential hue, light red (recent fixation) -> dark red (old); nulls black
+    cmap = plt.get_cmap("Reds")
+    lo, hi = 0.35, 0.95
+    col = {g: cmap(lo + (hi - lo) * i / max(1, len(inv) - 1)) for i, g in enumerate(inv)}
+    col.update({g: "black" for g in nul})
     return inv + nul, col
 
 
@@ -244,26 +249,31 @@ def plot(results, out, alpha, wsize):
                            gridspec_kw=dict(height_ratios=[1, 1, 1, 0.8]))
     for a in ax:
         for r in regions[regions["label"].isin(list(SHADE))].itertuples():
-            a.axvspan(r.start / 1e6, r.end / 1e6, color=SHADE[r.label][0], zorder=0, lw=0)
+            a.axvspan(r.start / 1e6, r.end / 1e6, ymin=0.965, ymax=1.0,
+                      color=SHADE[r.label][0], zorder=0, lw=0)
+            for x in (r.start, r.end):
+                a.axvline(x / 1e6, color="0.75", ls="-", lw=0.6, zorder=0)
         for r in regions[regions["label"] == "SDR"].itertuples():
-            a.axvline(r.start / 1e6, color="0.4", ls=":", lw=1, zorder=1)
+            a.axvline(r.start / 1e6, color="0.55", ls=":", lw=0.8, zorder=0)
 
     panels = [("fst", 1.0, "Hudson $F_{ST}$\nmales vs females"),
               ("het_male", 1e3, "male heterozygosity\n(per kb)"),
               ("het_female", 1e3, "female heterozygosity\n(per kb)")]
+    null_groups = {r["group"] for r in results if r["is_null"]}
     for g in order:
         sub = allwin[allwin["group"] == g]
         reps = sub["prefix"].unique()
+        ls = "--" if g in null_groups else "-"
         for i, (stat, scale, _) in enumerate(panels):
             if len(reps) > 1:
                 for p in reps:
                     d = sub[sub["prefix"] == p]
                     ax[i].plot(d["mid"] / 1e6, d[stat] * scale, color=col[g], lw=0.5, alpha=0.25)
             m = sub.groupby("mid")[stat].mean() * scale
-            ax[i].plot(m.index / 1e6, m.values, color=col[g], lw=1.6,
+            ax[i].plot(m.index / 1e6, m.values, color=col[g], lw=1.6, ls=ls,
                        label=f"{g} (n={len(reps)})" if i == 0 else None)
         nlq = (-np.log10(sub["q_het"].clip(lower=1e-300))).groupby(sub["mid"]).mean()
-        ax[3].plot(nlq.index / 1e6, nlq.values, color=col[g], lw=1.4)
+        ax[3].plot(nlq.index / 1e6, nlq.values, color=col[g], lw=1.4, ls=ls)
 
     for i, (_, _, lab) in enumerate(panels):
         ax[i].set_ylabel(lab)
@@ -274,6 +284,10 @@ def plot(results, out, alpha, wsize):
     ax[1].set_ylim(lo, hi)
     ax[2].set_ylim(lo, hi)
     ax[3].axhline(-np.log10(alpha), color="k", ls="--", lw=0.8)
+    # headroom so the stratum strip along the top never overlaps the data
+    for a in ax:
+        y0, y1 = a.get_ylim()
+        a.set_ylim(y0, y1 + 0.08 * (y1 - y0))
     ax[3].set_ylabel("het M vs F\nmean $-\\log_{10}(q)$")
     ax[3].set_xlabel("position (Mb)")
 
@@ -283,7 +297,7 @@ def plot(results, out, alpha, wsize):
     handles = [plt.Rectangle((0, 0), 1, 1, color=SHADE[l][0], label=SHADE[l][1])
                for l in dict.fromkeys(regions["label"]) if l in SHADE]
     if (regions["label"] == "SDR").any():
-        handles.append(plt.Line2D([], [], color="0.4", ls=":", label="SDR"))
+        handles.append(plt.Line2D([], [], color="0.55", ls=":", label="SDR"))
     if handles:
         ax[1].legend(handles=handles, frameon=False, loc="upper left",
                      bbox_to_anchor=(1.01, 1.0), fontsize=8)
@@ -420,7 +434,17 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.05, help="FDR threshold drawn on the plot")
     args = ap.parse_args()
 
-    prefixes = sorted(dict.fromkeys(re.sub(r"\.vcf$", "", p) for p in args.prefixes))
+    prefixes = []
+    for p in args.prefixes:
+        p = re.sub(r"\.vcf$", "", p)
+        if os.path.exists(f"{p}.vcf"):
+            prefixes.append(p)
+        else:
+            # usually an unexpanded shell glob that matched nothing
+            print(f"WARNING: no file {p}.vcf; skipping")
+    prefixes = sorted(dict.fromkeys(prefixes))
+    if not prefixes:
+        raise SystemExit("no input VCFs found")
     results = [analyse(p, args.window) for p in prefixes]
 
     lengths = {r["length"] for r in results}

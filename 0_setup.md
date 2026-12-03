@@ -4,7 +4,7 @@
 ```
 PROJDIR=/data/Wilson_Lab/projects/sex_linkage_benchmarking/
 SCRIPTDIR=${PROJDIR}/scripts/SexLinkageBenchmarking/
-mkdir -p ${PROJDIR}/output/{logs,trees,vcf,null}
+mkdir -p ${PROJDIR}/output/{logs,trees,vcf,null,plots}
 mkdir -p ${PROJDIR}/scripts
 cd ${PROJDIR}
 
