@@ -18,9 +18,13 @@ Statistics, per dataset (one run) and non-overlapping window of --window bp:
   Het     per-individual heterozygosity = heterozygous genotypes / window length
           (per bp; monomorphic sites count), averaged across the run's males and
           across its females; dhet = male mean - female mean.
+  Test    within-run test of male vs female het: Mann-Whitney U on the run's
+          males vs females, with BH FDR across windows within the run (q_run).
 
 Across runs, per group (time since fixation) and window:
   mean and 95% t confidence interval of FST, male het, female het and dhet;
+  the median of the per-run -log10(q_run), with a distribution-free 95% CI
+  for the median (order statistics; needs >= 6 runs);
   a PAIRED test of male vs female het: Wilcoxon signed-rank on the per-run
   differences (one pair per run), with Benjamini-Hochberg FDR across windows
   within each group.
@@ -36,13 +40,14 @@ Grouping and colours
 
 Outputs, in --outdir (e.g. ${PROJDIR}/output/plots):
   <name>.windows.tsv            every window of every run (prefix, group, replicate,
-                                sites, FST, male het, female het, dhet)
+                                sites, FST, male het, female het, dhet, p_run, q_run)
   <name>.windows_by_group.tsv   per group and window: n runs, mean / lo / hi of each
-                                statistic, paired p and q
+                                statistic, median / lo / hi of per-run -log10(q),
+                                paired p and q
   <name>.regions.tsv            the same per-run statistics for each truth region
   <name>.pdf / .png             four panels on a shared x axis: FST; male het; female
-                                het (each mean + 95% CI band per group); paired
-                                -log10(q). Strata are marked by thin boundary lines
+                                het (each mean + 95% CI band per group); per-run
+                                -log10(q_run) as median + 95% CI band per group. Strata are marked by thin boundary lines
                                 and a strip along the top of each panel (dark = old
                                 stratum, light = new inversion); the SDR is dotted.
   <name>.summary.pdf / .png     sensitivity summary: region-level FST and male -
@@ -80,7 +85,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.stats import false_discovery_control, wilcoxon
+from scipy.stats import binom, false_discovery_control, mannwhitneyu, wilcoxon
 from scipy.stats import t as t_dist
 
 
@@ -156,6 +161,28 @@ def ci95(v):
     return m, m - h, m + h, n
 
 
+def within_run_p(hm, hf):
+    """Mann-Whitney U test of male vs female per-individual het within one run."""
+    if len(hm) < 2 or len(hf) < 2:
+        return np.nan
+    if np.all(np.concatenate([hm, hf]) == hm[0]):
+        return np.nan
+    return mannwhitneyu(hm, hf, alternative="two-sided").pvalue
+
+
+def median_ci95(v):
+    """Median and distribution-free 95% CI of the median (order statistics)."""
+    v = np.asarray(v, dtype=float)
+    v = np.sort(v[~np.isnan(v)])
+    n = len(v)
+    if n == 0:
+        return np.nan, np.nan, np.nan
+    if n < 6:                                   # too few runs for a 95% CI
+        return np.median(v), np.nan, np.nan
+    j = max(int(binom.ppf(0.025, n, 0.5)), 1)   # 1-based rank of the lower bound
+    return np.median(v), v[j - 1], v[n - j]
+
+
 def paired_p(d):
     """Wilcoxon signed-rank test that the within-run differences (male - female)
     are centred on zero. Each run contributes one pair."""
@@ -178,8 +205,15 @@ def window_stats(pos, num, den, het, is_male, wsize, length):
         rows.append(dict(start=start, end=end, mid=(start + end) / 2, n_sites=int(sel.sum()),
                          fst=np.nansum(num[sel]) / sd if sd > 0 else np.nan,
                          het_male=hm.mean(), het_female=hf.mean(),
-                         dhet=hm.mean() - hf.mean()))
-    return pd.DataFrame(rows)
+                         dhet=hm.mean() - hf.mean(),
+                         p_run=within_run_p(hm, hf) if sel.any() else np.nan))
+    df = pd.DataFrame(rows)
+    # BH across windows within this run
+    ok = df["p_run"].notna()
+    df["q_run"] = np.nan
+    if ok.any():
+        df.loc[ok, "q_run"] = false_discovery_control(df.loc[ok, "p_run"].to_numpy(), method="bh")
+    return df
 
 
 def region_stats(pos, num, den, het, is_male, regions):
@@ -251,6 +285,8 @@ def group_windows(allwin):
         for st in WIN_STATS:
             m, lo, hi, _ = ci95(d[st])
             row[f"{st}_mean"], row[f"{st}_lo"], row[f"{st}_hi"] = m, lo, hi
+        nlq = -np.log10(d["q_run"].clip(lower=1e-300))
+        row["nlq_run_median"], row["nlq_run_lo"], row["nlq_run_hi"] = median_ci95(nlq)
         row["p_paired"] = paired_p(d["dhet"])
         rows.append(row)
     gw = pd.DataFrame(rows)
@@ -313,7 +349,8 @@ def plot(results, gw, out, alpha, wsize):
                                color=col[g], alpha=0.18, lw=0)
             ax[i].plot(x, d[f"{stat}_mean"] * scale, color=col[g], lw=1.5, ls=ls,
                        label=f"{g} (n={n} runs)" if i == 0 else None)
-        ax[3].plot(x, -np.log10(d["q_paired"].clip(lower=1e-300)), color=col[g], lw=1.4, ls=ls)
+        ax[3].fill_between(x, d["nlq_run_lo"], d["nlq_run_hi"], color=col[g], alpha=0.18, lw=0)
+        ax[3].plot(x, d["nlq_run_median"], color=col[g], lw=1.4, ls=ls)
 
     for i, (_, _, lab) in enumerate(panels):
         ax[i].set_ylabel(lab)
@@ -328,7 +365,7 @@ def plot(results, gw, out, alpha, wsize):
     for a in ax:
         y0, y1 = a.get_ylim()
         a.set_ylim(y0, y1 + 0.08 * (y1 - y0))
-    ax[3].set_ylabel("het M vs F, paired\nwithin run: $-\\log_{10}(q)$")
+    ax[3].set_ylabel("het M vs F within run\n$-\\log_{10}(q)$: median, 95% CI")
     ax[3].set_xlabel("position (Mb)")
 
     leg1 = ax[0].legend(frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1.0),
