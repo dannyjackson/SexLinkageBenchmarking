@@ -11,48 +11,53 @@ Inputs, per prefix (from 1c_recap_sample_vcf.py or 1b_null_msprime_vcf.py):
   <prefix>.run.tsv       optional (1c): supplies T_since_fixation and INVERSION,
                          which are used to group and colour the outputs
 
-Statistics, in non-overlapping windows of --window bp:
+Statistics, per dataset (one run) and non-overlapping window of --window bp:
   FST     Hudson's estimator between males and females (Bhatia et al. 2013),
           as a ratio of averages: sum(numerator) / sum(denominator) over the
           biallelic sites in the window.
   Het     per-individual heterozygosity = heterozygous genotypes / window length
-          (per bp; monomorphic sites count). Reported as the mean across males
-          and across females.
-  Test    two-sided Mann-Whitney U test of male vs female per-individual
-          heterozygosity in each window, with Benjamini-Hochberg FDR correction
-          across windows. The same test is run on each truth region as a whole.
+          (per bp; monomorphic sites count), averaged across the run's males and
+          across its females; dhet = male mean - female mean.
+
+Across runs, per group (time since fixation) and window:
+  mean and 95% t confidence interval of FST, male het, female het and dhet;
+  a PAIRED test of male vs female het: Wilcoxon signed-rank on the per-run
+  differences (one pair per run), with Benjamini-Hochberg FDR across windows
+  within each group.
 
 Grouping and colours
   Each prefix is assigned to a group:
     "t = <T>"        1c output with the inversion (T = generations since fixation)
     "null t = <T>"   1c output with INVERSION=F
     "1b null"        1b output (no run.tsv)
-  Groups with an inversion are shades of red, light for recent fixation and
-  dark for old; nulls are black dashed lines. When a group has several replicates, each replicate is drawn
-  as a thin line and the group mean as a thick line.
+  Groups with an inversion are shades of red, light for recent fixation and dark
+  for old; nulls are black dashed lines. Each group is drawn as its mean across
+  runs with a 95% CI band.
 
 Outputs, in --outdir (e.g. ${PROJDIR}/output/plots):
-  <name>.windows.tsv   every window of every prefix, with prefix and group columns
-  <name>.regions.tsv   whole-region statistics for every prefix
-  <name>.pdf / .png    four panels on shared x axes: FST; male het; female het;
-                       -log10(q) of the het test (group mean). Strata are marked by
-                       thin boundary lines and a strip along the top of each
-                       panel (dark = old stratum, light = new inversion); the
-                       SDR is dotted.
-
-  <name>.summary.pdf / .png
-                       sensitivity summary: region-level FST and male - female
-                       heterozygosity against time since fixation, one line per
-                       region (new inversion, old stratum, PAR flanks). Points are
-                       replicates, bars are mean +/- SE, and dotted lines are the
-                       95th percentile of the null datasets for that region.
-                       Regions are taken from the first dataset with a new
-                       inversion and applied to every dataset, so nulls are
-                       measured over the same coordinates.
-  <name>.summary.tsv   per group and region: n, mean and SE of FST and of male -
-                       female het, the null 95th percentile, and power (the
-                       fraction of replicates above it)
-  <name>.summary_per_dataset.tsv   the region values for every dataset
+  <name>.windows.tsv            every window of every run (prefix, group, replicate,
+                                sites, FST, male het, female het, dhet)
+  <name>.windows_by_group.tsv   per group and window: n runs, mean / lo / hi of each
+                                statistic, paired p and q
+  <name>.regions.tsv            the same per-run statistics for each truth region
+  <name>.pdf / .png             four panels on a shared x axis: FST; male het; female
+                                het (each mean + 95% CI band per group); paired
+                                -log10(q). Strata are marked by thin boundary lines
+                                and a strip along the top of each panel (dark = old
+                                stratum, light = new inversion); the SDR is dotted.
+  <name>.summary.pdf / .png     sensitivity summary: region-level FST and male -
+                                female het against time since fixation, one line per
+                                region (new inversion, old stratum, PAR flanks), as
+                                mean and 95% CI across runs. Dotted lines are the
+                                95th percentile of the null runs for that region.
+                                Regions are taken from the first dataset with a new
+                                inversion and applied to every dataset, so nulls are
+                                measured over the same coordinates.
+  <name>.summary.tsv            per group and region: n, mean and 95% CI of FST and
+                                of male - female het, the paired Wilcoxon p for male
+                                vs female het, the null 95th percentile, and power
+                                (the fraction of runs above it)
+  <name>.summary_per_dataset.tsv   the region values for every run
 
 Multiallelic sites (rare with JC69 mutations) are skipped for FST, but still
 count toward heterozygosity.
@@ -75,7 +80,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.stats import false_discovery_control, mannwhitneyu
+from scipy.stats import false_discovery_control, wilcoxon
+from scipy.stats import t as t_dist
 
 
 # ---------------------------------------------------------------- input
@@ -136,10 +142,28 @@ def hudson_components(g_m, g_f):
     return num, den
 
 
-def mw_p(hm, hf):
-    if np.all(hm == hm[0]) and np.all(hf == hf[0]) and hm[0] == hf[0]:
+def ci95(v):
+    """Mean and 95% t confidence interval across runs."""
+    v = np.asarray(v, dtype=float)
+    v = v[~np.isnan(v)]
+    n = len(v)
+    if n == 0:
+        return np.nan, np.nan, np.nan, 0
+    m = v.mean()
+    if n < 2:
+        return m, np.nan, np.nan, n
+    h = t_dist.ppf(0.975, n - 1) * v.std(ddof=1) / np.sqrt(n)
+    return m, m - h, m + h, n
+
+
+def paired_p(d):
+    """Wilcoxon signed-rank test that the within-run differences (male - female)
+    are centred on zero. Each run contributes one pair."""
+    d = np.asarray(d, dtype=float)
+    d = d[~np.isnan(d)]
+    if len(d) < 2 or np.all(d == 0):
         return np.nan
-    return mannwhitneyu(hm, hf, alternative="two-sided").pvalue
+    return wilcoxon(d, zero_method="wilcox", alternative="two-sided").pvalue
 
 
 def window_stats(pos, num, den, het, is_male, wsize, length):
@@ -154,14 +178,8 @@ def window_stats(pos, num, den, het, is_male, wsize, length):
         rows.append(dict(start=start, end=end, mid=(start + end) / 2, n_sites=int(sel.sum()),
                          fst=np.nansum(num[sel]) / sd if sd > 0 else np.nan,
                          het_male=hm.mean(), het_female=hf.mean(),
-                         het_ratio_m_f=hm.mean() / hf.mean() if hf.mean() > 0 else np.nan,
-                         p_het=mw_p(hm, hf) if sel.any() else np.nan))
-    df = pd.DataFrame(rows)
-    ok = df["p_het"].notna()
-    df["q_het"] = np.nan
-    if ok.any():
-        df.loc[ok, "q_het"] = false_discovery_control(df.loc[ok, "p_het"].to_numpy(), method="bh")
-    return df
+                         dhet=hm.mean() - hf.mean()))
+    return pd.DataFrame(rows)
 
 
 def region_stats(pos, num, den, het, is_male, regions):
@@ -176,8 +194,7 @@ def region_stats(pos, num, den, het, is_male, regions):
         rows.append(dict(label=r.label, start=r.start, end=r.end, n_sites=int(sel.sum()),
                          fst=np.nansum(num[sel]) / sd if sd > 0 else np.nan,
                          het_male=hm.mean(), het_female=hf.mean(),
-                         het_ratio_m_f=hm.mean() / hf.mean() if hf.mean() > 0 else np.nan,
-                         p_het=mw_p(hm, hf) if sel.any() else np.nan))
+                         dhet=hm.mean() - hf.mean()))
     return pd.DataFrame(rows)
 
 
@@ -219,6 +236,33 @@ def analyse(prefix, wsize):
                 arrays=(pos, num, den, het, is_male))
 
 
+# ---------------------------------------------------------------- across runs
+WIN_STATS = ("fst", "het_male", "het_female", "dhet")
+
+
+def group_windows(allwin):
+    """Per group and window: mean and 95% CI across runs for each statistic, and
+    a paired Wilcoxon signed-rank test of male vs female het (one pair per run),
+    with BH FDR across windows within each group."""
+    rows = []
+    for (g, mid), d in allwin.groupby(["group", "mid"], sort=False):
+        row = dict(group=g, start=d["start"].iloc[0], end=d["end"].iloc[0], mid=mid,
+                   n_runs=d["prefix"].nunique(), mean_sites=d["n_sites"].mean())
+        for st in WIN_STATS:
+            m, lo, hi, _ = ci95(d[st])
+            row[f"{st}_mean"], row[f"{st}_lo"], row[f"{st}_hi"] = m, lo, hi
+        row["p_paired"] = paired_p(d["dhet"])
+        rows.append(row)
+    gw = pd.DataFrame(rows)
+    gw["q_paired"] = np.nan
+    for g, d in gw.groupby("group", sort=False):
+        ok = d["p_paired"].notna()
+        if ok.any():
+            gw.loc[d.index[ok], "q_paired"] = false_discovery_control(
+                d.loc[ok, "p_paired"].to_numpy(), method="bh")
+    return gw
+
+
 # ---------------------------------------------------------------- plot
 # Strata are marked by thin boundary lines and a narrow strip along the top of
 # each panel, so they don't sit behind the data.
@@ -240,10 +284,9 @@ def group_colours(results):
     return inv + nul, col
 
 
-def plot(results, out, alpha, wsize):
+def plot(results, gw, out, alpha, wsize):
     order, col = group_colours(results)
     regions = results[0]["regions"]
-    allwin = pd.concat([r["win"] for r in results])
 
     fig, ax = plt.subplots(4, 1, figsize=(11, 10), sharex=True,
                            gridspec_kw=dict(height_ratios=[1, 1, 1, 0.8]))
@@ -261,19 +304,16 @@ def plot(results, out, alpha, wsize):
               ("het_female", 1e3, "female heterozygosity\n(per kb)")]
     null_groups = {r["group"] for r in results if r["is_null"]}
     for g in order:
-        sub = allwin[allwin["group"] == g]
-        reps = sub["prefix"].unique()
+        d = gw[gw["group"] == g].sort_values("mid")
+        x = d["mid"] / 1e6
         ls = "--" if g in null_groups else "-"
+        n = int(d["n_runs"].max())
         for i, (stat, scale, _) in enumerate(panels):
-            if len(reps) > 1:
-                for p in reps:
-                    d = sub[sub["prefix"] == p]
-                    ax[i].plot(d["mid"] / 1e6, d[stat] * scale, color=col[g], lw=0.5, alpha=0.25)
-            m = sub.groupby("mid")[stat].mean() * scale
-            ax[i].plot(m.index / 1e6, m.values, color=col[g], lw=1.6, ls=ls,
-                       label=f"{g} (n={len(reps)})" if i == 0 else None)
-        nlq = (-np.log10(sub["q_het"].clip(lower=1e-300))).groupby(sub["mid"]).mean()
-        ax[3].plot(nlq.index / 1e6, nlq.values, color=col[g], lw=1.4, ls=ls)
+            ax[i].fill_between(x, d[f"{stat}_lo"] * scale, d[f"{stat}_hi"] * scale,
+                               color=col[g], alpha=0.18, lw=0)
+            ax[i].plot(x, d[f"{stat}_mean"] * scale, color=col[g], lw=1.5, ls=ls,
+                       label=f"{g} (n={n} runs)" if i == 0 else None)
+        ax[3].plot(x, -np.log10(d["q_paired"].clip(lower=1e-300)), color=col[g], lw=1.4, ls=ls)
 
     for i, (_, _, lab) in enumerate(panels):
         ax[i].set_ylabel(lab)
@@ -288,11 +328,11 @@ def plot(results, out, alpha, wsize):
     for a in ax:
         y0, y1 = a.get_ylim()
         a.set_ylim(y0, y1 + 0.08 * (y1 - y0))
-    ax[3].set_ylabel("het M vs F\nmean $-\\log_{10}(q)$")
+    ax[3].set_ylabel("het M vs F, paired\nwithin run: $-\\log_{10}(q)$")
     ax[3].set_xlabel("position (Mb)")
 
     leg1 = ax[0].legend(frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1.0),
-                        fontsize=8, title="group (replicates)", title_fontsize=8)
+                        fontsize=8, title="group (runs); band = 95% CI", title_fontsize=8)
     ax[0].add_artist(leg1)
     handles = [plt.Rectangle((0, 0), 1, 1, color=SHADE[l][0], label=SHADE[l][1])
                for l in dict.fromkeys(regions["label"]) if l in SHADE]
@@ -353,9 +393,11 @@ def summary_stats(results, intervals):
 
 
 def summarise(per):
-    """Mean, SE and n per group and region. Where nulls exist, also the fraction of
-    replicates above the 95th percentile of the pooled nulls for the same region
-    (power at a 5% false-positive rate)."""
+    """Per group and region: n runs, mean and 95% CI across runs of FST and of
+    male - female het, and a paired Wilcoxon signed-rank test of male vs female het
+    (one pair per run). Where nulls exist, also the fraction of runs above the 95th
+    percentile of the pooled nulls for the same region (power at a 5%
+    false-positive rate)."""
     out = []
     nulls = per[per["is_null"]]
     for (g, region), d in per.groupby(["group", "region"], sort=False):
@@ -363,8 +405,7 @@ def summarise(per):
                    region=region, n=len(d))
         for stat in ("fst", "dhet_per_kb"):
             v = d[stat].dropna()
-            row[f"{stat}_mean"] = v.mean()
-            row[f"{stat}_se"] = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan
+            row[f"{stat}_mean"], row[f"{stat}_lo"], row[f"{stat}_hi"], _ = ci95(v)
             nv = nulls.loc[nulls["region"] == region, stat].dropna()
             if len(nv) and not row["is_null"]:
                 thr = np.quantile(nv, 0.95)
@@ -373,6 +414,7 @@ def summarise(per):
             else:
                 row[f"{stat}_null95"] = np.nan
                 row[f"{stat}_power"] = np.nan
+        row["dhet_p_paired"] = paired_p(d["dhet_per_kb"])
         out.append(row)
     return pd.DataFrame(out)
 
@@ -383,8 +425,7 @@ def plot_summary(per, summ, out):
     order = list(groups["group"])
     xpos = {g: i for i, g in enumerate(order)}
     regions = [r for r in REGION_COL if r in set(per["region"])]
-    offs = dict(zip(regions, np.linspace(-0.18, 0.18, len(regions))))
-    rng = np.random.default_rng(0)
+    offs = dict(zip(regions, np.linspace(-0.15, 0.15, len(regions))))
 
     fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
     stats = [("fst", "region $F_{ST}$ (males vs females)"),
@@ -395,13 +436,11 @@ def plot_summary(per, summ, out):
             a.axvspan(-0.5, n_null - 0.5, color="0.93", zorder=0, lw=0)
         for region in regions:
             c = REGION_COL[region]
-            d = per[per["region"] == region]
-            x = d["group"].map(xpos) + offs[region]
-            a.scatter(x + rng.uniform(-0.04, 0.04, len(d)), d[stat], s=10, color=c,
-                      alpha=0.35, lw=0, zorder=2)
             m = summ[summ["region"] == region].set_index("group").reindex(order)
             xm = np.arange(len(order)) + offs[region]
-            a.errorbar(xm, m[f"{stat}_mean"], yerr=m[f"{stat}_se"], color=c, lw=1.6,
+            yerr = np.vstack([m[f"{stat}_mean"] - m[f"{stat}_lo"],
+                              m[f"{stat}_hi"] - m[f"{stat}_mean"]])
+            a.errorbar(xm, m[f"{stat}_mean"], yerr=yerr, color=c, lw=1.6,
                        marker="o", ms=5, capsize=3, zorder=3, label=region)
             # null 95th percentile for this region: the detection threshold
             thr = m[f"{stat}_null95"].dropna()
@@ -415,7 +454,7 @@ def plot_summary(per, summ, out):
     h, l = ax[0].get_legend_handles_labels()
     fig.legend(h, l, frameon=False, fontsize=9, loc="lower center", ncol=len(l),
                bbox_to_anchor=(0.5, -0.04))
-    fig.suptitle("Sensitivity by region: points = replicates; bars = mean $\\pm$ SE; "
+    fig.suptitle("Sensitivity by region: mean and 95% CI across runs; "
                  "dotted = 95th percentile of nulls (same coordinates)", fontsize=10)
     fig.tight_layout()
     fig.savefig(f"{out}.pdf", bbox_inches="tight")
@@ -454,7 +493,7 @@ def main():
                      .itertuples(index=False)) for r in results if not r["is_null"]}
     if len(layouts) > 1:
         print("WARNING: inversion/old-block coordinates differ between datasets; "
-              "shading uses the first dataset's regions")
+              "stratum markers use the first dataset's regions")
 
     os.makedirs(args.outdir, exist_ok=True)
     out = os.path.join(args.outdir, args.name)
@@ -462,7 +501,9 @@ def main():
                                                    index=False, float_format="%.6g")
     reg = pd.concat([r["reg"] for r in results])
     reg.to_csv(f"{out}.regions.tsv", sep="\t", index=False, float_format="%.6g")
-    plot(results, out, args.alpha, args.window)
+    gw = group_windows(pd.concat([r["win"] for r in results]))
+    gw.to_csv(f"{out}.windows_by_group.tsv", sep="\t", index=False, float_format="%.6g")
+    plot(results, gw, out, args.alpha, args.window)
 
     # sensitivity summary (separate figure)
     per = summary_stats(results, fixed_intervals(results))
@@ -478,13 +519,16 @@ def main():
               "are unreliable below ~20 nulls")
 
     summary = (reg.groupby(["group", "label"], sort=False)
-                  [["fst", "het_male", "het_female", "het_ratio_m_f"]].mean())
+                  [["fst", "het_male", "het_female", "dhet"]].mean())
     pd.set_option("display.width", 140)
     print(summary.to_string(float_format=lambda v: f"{v:.4g}"))
-    cols = ["group", "region", "n", "fst_mean", "fst_power", "dhet_per_kb_mean", "dhet_per_kb_power"]
-    print("\nsensitivity summary (power = fraction of replicates above the null 95th percentile):")
+    cols = ["group", "region", "n", "fst_mean", "fst_lo", "fst_hi", "fst_power",
+            "dhet_per_kb_mean", "dhet_per_kb_lo", "dhet_per_kb_hi", "dhet_p_paired",
+            "dhet_per_kb_power"]
+    print("\nsensitivity summary (mean, 95% CI across runs; dhet_p_paired = paired Wilcoxon of "
+          "M vs F het within runs;\npower = fraction of runs above the null 95th percentile):")
     print(summ[cols].to_string(index=False, float_format=lambda v: f"{v:.4g}"))
-    print(f"\nwrote {out}.windows.tsv, {out}.regions.tsv, {out}.pdf/.png, "
+    print(f"\nwrote {out}.windows.tsv, {out}.windows_by_group.tsv, {out}.regions.tsv, {out}.pdf/.png, "
           f"{out}.summary.tsv, {out}.summary_per_dataset.tsv, {out}.summary.pdf/.png")
 
 

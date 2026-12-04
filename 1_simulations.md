@@ -1,5 +1,14 @@
 ## 1. Simulations
 
+**Workflow.** For a batch, set the parameters and run 1e. It runs 1a and 1c for every replicate, with and without the inversion, on SLURM. The single-replicate commands in 1a–1c below are for testing and debugging. Then run 1d on the outputs.
+
+**Test first** at small N (each run takes seconds):
+```
+cd ${PROJDIR}/output/trees
+slim -d N=200 -d SDR_AGE=800 -d "T2S=c(0,10)" -d INV_S=0.1 -d "OUT='test'" -d SEED=1 \
+     ${SCRIPTDIR}/1a_newly_sex_linked.slim
+```
+
 ### Parameters
 Set these once per batch. All rates are **per generation**.
 ```
@@ -122,7 +131,7 @@ Phase is ignored.
 cd ${PROJDIR}/output/vcf
 
 # all divergence times of replicate 1, plus its matched null
-python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefixes rep1_inv_t*.vcf \
+python ${SCRIPTDIR}/1d_fst_het_by_sex.py --prefixes rep1_inv_t*.vcf rep1_null_t*.vcf \
     --outdir ${PROJDIR}/output/plots --name rep1 --window 10000
 
 # every replicate, every time since fixation
