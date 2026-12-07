@@ -4,6 +4,13 @@
 
 **Test first** at small N (each run takes seconds):
 ```
+mamba activate sexlink
+
+PROJDIR=/data/Wilson_Lab/projects/sex_linkage_benchmarking/
+SCRIPTDIR=${PROJDIR}/scripts/SexLinkageBenchmarking/
+git clone https://github.com/dannyjackson/SexLinkageBenchmarking.git
+cd ${SCRIPTDIR} && git pull && cd ${PROJDIR}
+
 cd ${PROJDIR}/output/trees
 slim -d N=200 -d SDR_AGE=800 -d "T2S=c(0,10)" -d INV_S=0.1 -d "OUT='test'" -d SEED=1 \
      ${SCRIPTDIR}/1a_newly_sex_linked.slim
@@ -179,7 +186,13 @@ For the summary, region coordinates are taken from the first dataset with a new 
 
 The null uses the same seed as its replicate, so the two share an identical history up to T1 (a paired null). Logs go to `${PROJDIR}/output/logs/sexlink_sim_<jobid>_<task>.out`.
 
-Parameters default to the values in the Parameters block above. Override them in the environment or in a params file, for example:
+Run with the parameters set to the values in the Parameters block above.
+```
+export PROJDIR SCRIPTDIR N L R SDR_FRAC OLD_FRAC INV_FRAC INV_S SDR_AGE T2S MAX_FIX_GENS MU NSAMP NREPS
+bash ${SCRIPTDIR}/1e_run_replicates.sh
+```
+
+Or override them in a params file, for example:
 ```
 cat > ${PROJDIR}/params_batch1.sh <<'EOF'
 PROJDIR=/data/Wilson_Lab/projects/sex_linkage_benchmarking

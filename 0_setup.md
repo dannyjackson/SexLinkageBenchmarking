@@ -6,9 +6,10 @@ PROJDIR=/data/Wilson_Lab/projects/sex_linkage_benchmarking/
 SCRIPTDIR=${PROJDIR}/scripts/SexLinkageBenchmarking/
 mkdir -p ${PROJDIR}/output/{logs,trees,vcf,null,plots}
 mkdir -p ${PROJDIR}/scripts
-cd ${PROJDIR}
 
+cd ${PROJDIR}/scripts/
 git clone https://github.com/dannyjackson/SexLinkageBenchmarking.git
+
 cd ${SCRIPTDIR}
 git pull
 ```
