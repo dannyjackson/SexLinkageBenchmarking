@@ -12,9 +12,10 @@ Inputs, per prefix (from 1c_recap_sample_vcf.py or 1b_null_msprime_vcf.py):
                          which are used to group and colour the outputs
 
 Statistics, per dataset (one run) and non-overlapping window of --window bp:
-  FST     Hudson's estimator between males and females (Bhatia et al. 2013),
-          as a ratio of averages: sum(numerator) / sum(denominator) over the
-          biallelic sites in the window.
+  FST     Weir & Cockerham's (1984) theta between males and females, from
+          genotypes (including observed heterozygosity), as the weighted
+          estimate vcftools reports: sum(a) / sum(a + b + c) over the biallelic
+          sites in the window.
   Het     per-individual heterozygosity = heterozygous genotypes / window length
           (per bp; monomorphic sites count), averaged across the run's males and
           across its females; dhet = male mean - female mean.
@@ -63,6 +64,18 @@ Outputs, in --outdir (e.g. ${PROJDIR}/output/plots):
                                 vs female het, the null 95th percentile, and power
                                 (the fraction of runs above it)
   <name>.summary_per_dataset.tsv   the region values for every run
+  <name>.xy_identity.pdf / .png
+                                single-male X-Y percent identity, as if one male's
+                                assembled Y were aligned to his own X: 100 x (1 -
+                                heterozygous sites / bp) for ONE male per run (the
+                                first male, e.g. M0001). Left: along the chromosome,
+                                median + 95% CI of the median across runs per group.
+                                Right: by region against time since fixation.
+                                Assumes SNPs only, a collinear Y and a perfect
+                                assembly and alignment. Values are in
+                                windows_by_group.tsv (xy_pid_*), summary.tsv
+                                (xy_pid_*) and, per run, windows.tsv (xy_diffs,
+                                xy_pid) and summary_per_dataset.tsv (xy_pid).
 
 Multiallelic sites (rare with JC69 mutations) are skipped for FST, but still
 count toward heterozygosity.
@@ -134,14 +147,28 @@ def read_vcf(path):
 
 
 # ---------------------------------------------------------------- statistics
-def hudson_components(g_m, g_f):
-    """Per-site Hudson FST numerator and denominator; NaN at non-biallelic sites."""
+def wc_components(g_m, g_f):
+    """Per-site Weir & Cockerham (1984) variance components for two groups
+    (males, females), as in vcftools --weir-fst-pop. Returns (a, a + b + c);
+    the weighted FST of a set of sites is sum(a) / sum(a + b + c).
+    NaN at non-biallelic sites."""
     biallelic = np.maximum(g_m.max(axis=(1, 2), initial=0), g_f.max(axis=(1, 2), initial=0)) <= 1
-    n1, n2 = 2 * g_m.shape[1], 2 * g_f.shape[1]
-    p1 = (g_m == 1).sum(axis=(1, 2)) / n1
-    p2 = (g_f == 1).sum(axis=(1, 2)) / n2
-    num = (p1 - p2) ** 2 - p1 * (1 - p1) / (n1 - 1) - p2 * (1 - p2) / (n2 - 1)
-    den = p1 * (1 - p2) + p2 * (1 - p1)
+    r = 2.0
+    n1, n2 = float(g_m.shape[1]), float(g_f.shape[1])           # individuals per group
+    p1 = (g_m == 1).sum(axis=(1, 2)) / (2 * n1)                 # alt allele frequency
+    p2 = (g_f == 1).sum(axis=(1, 2)) / (2 * n2)
+    h1 = (g_m[:, :, 0] != g_m[:, :, 1]).mean(axis=1)            # observed heterozygosity
+    h2 = (g_f[:, :, 0] != g_f[:, :, 1]).mean(axis=1)
+    nbar = (n1 + n2) / r
+    nc = (r * nbar - (n1 ** 2 + n2 ** 2) / (r * nbar)) / (r - 1)
+    pbar = (n1 * p1 + n2 * p2) / (r * nbar)
+    s2 = (n1 * (p1 - pbar) ** 2 + n2 * (p2 - pbar) ** 2) / ((r - 1) * nbar)
+    hbar = (n1 * h1 + n2 * h2) / (r * nbar)
+    pq = pbar * (1 - pbar)
+    a = nbar / nc * (s2 - (pq - (r - 1) / r * s2 - hbar / 4) / (nbar - 1))
+    b = nbar / (nbar - 1) * (pq - (r - 1) / r * s2 - (2 * nbar - 1) / (4 * nbar) * hbar)
+    c = hbar / 2
+    num, den = a, a + b + c
     num[~biallelic] = np.nan
     den[~biallelic] = np.nan
     return num, den
@@ -193,7 +220,7 @@ def paired_p(d):
     return wilcoxon(d, zero_method="wilcox", alternative="two-sided").pvalue
 
 
-def window_stats(pos, num, den, het, is_male, wsize, length):
+def window_stats(pos, num, den, het, is_male, focal, wsize, length):
     rows = []
     win_idx = pos // wsize
     for w, start in enumerate(range(0, length, wsize)):
@@ -206,6 +233,8 @@ def window_stats(pos, num, den, het, is_male, wsize, length):
                          fst=np.nansum(num[sel]) / sd if sd > 0 else np.nan,
                          het_male=hm.mean(), het_female=hf.mean(),
                          dhet=hm.mean() - hf.mean(),
+                         xy_diffs=int(het[sel, focal].sum()),
+                         xy_pid=100.0 * (1.0 - het[sel, focal].sum() / (end - start)),
                          p_run=within_run_p(hm, hf) if sel.any() else np.nan))
     df = pd.DataFrame(rows)
     # BH across windows within this run
@@ -244,8 +273,11 @@ def analyse(prefix, wsize):
         raise SystemExit(f"{prefix}: need at least 2 males and 2 females")
 
     het = g[:, :, 0] != g[:, :, 1]
-    num, den = hudson_components(g[:, is_male], g[:, ~is_male])
-    win = window_stats(pos, num, den, het, is_male, wsize, length)
+    num, den = wc_components(g[:, is_male], g[:, ~is_male])
+    # one male per run for X-Y identity: the first male by name (e.g. M0001)
+    male_names = sorted(n for n, m in zip(names, is_male) if m)
+    focal = names.index(male_names[0])
+    win = window_stats(pos, num, den, het, is_male, focal, wsize, length)
     reg = region_stats(pos, num, den, het, is_male, regions)
 
     # group label and sort key
@@ -263,11 +295,13 @@ def analyse(prefix, wsize):
         df.insert(1, "group", group)
         df.insert(2, "replicate", int(rep.group(1)) if rep else np.nan)
     win.insert(3, "chrom", contig)
+    win.insert(4, "focal_male", names[focal])
     return dict(prefix=base, group=group, key=key, is_null=is_null,
                 win=win, reg=reg, regions=regions, n_m=int(is_male.sum()),
                 n_f=int((~is_male).sum()), length=length,
                 rep=int(rep.group(1)) if rep else np.nan,
-                arrays=(pos, num, den, het, is_male))
+                focal_male=names[focal],
+                arrays=(pos, num, den, het, is_male, focal))
 
 
 # ---------------------------------------------------------------- across runs
@@ -287,6 +321,7 @@ def group_windows(allwin):
             row[f"{st}_mean"], row[f"{st}_lo"], row[f"{st}_hi"] = m, lo, hi
         nlq = -np.log10(d["q_run"].clip(lower=1e-300))
         row["nlq_run_median"], row["nlq_run_lo"], row["nlq_run_hi"] = median_ci95(nlq)
+        row["xy_pid_median"], row["xy_pid_lo"], row["xy_pid_hi"] = median_ci95(d["xy_pid"])
         row["p_paired"] = paired_p(d["dhet"])
         rows.append(row)
     gw = pd.DataFrame(rows)
@@ -335,7 +370,7 @@ def plot(results, gw, out, alpha, wsize):
         for r in regions[regions["label"] == "SDR"].itertuples():
             a.axvline(r.start / 1e6, color="0.55", ls=":", lw=0.8, zorder=0)
 
-    panels = [("fst", 1.0, "Hudson $F_{ST}$\nmales vs females"),
+    panels = [("fst", 1.0, "Weir & Cockerham $F_{ST}$\nmales vs females"),
               ("het_male", 1e3, "male heterozygosity\n(per kb)"),
               ("het_female", 1e3, "female heterozygosity\n(per kb)")]
     null_groups = {r["group"] for r in results if r["is_null"]}
@@ -412,7 +447,7 @@ def summary_stats(results, intervals):
     """Region-level FST and male - female het for every dataset, over fixed intervals."""
     rows = []
     for res in results:
-        pos, num, den, het, is_male = res["arrays"]
+        pos, num, den, het, is_male, focal = res["arrays"]
         for label in dict.fromkeys(l for l, _, _ in intervals):
             sel = np.zeros(len(pos), dtype=bool)
             span = 0
@@ -425,7 +460,9 @@ def summary_stats(results, intervals):
             rows.append(dict(prefix=res["prefix"], group=res["group"], key=res["key"],
                              is_null=res["is_null"], replicate=res["rep"], region=label,
                              fst=np.nansum(num[sel]) / sd if sd > 0 else np.nan,
-                             dhet_per_kb=(h[is_male].mean() - h[~is_male].mean()) * 1e3))
+                             dhet_per_kb=(h[is_male].mean() - h[~is_male].mean()) * 1e3,
+                             xy_pid=100.0 * (1.0 - h[focal]),
+                             focal_male=res["focal_male"]))
     return pd.DataFrame(rows)
 
 
@@ -452,6 +489,7 @@ def summarise(per):
                 row[f"{stat}_null95"] = np.nan
                 row[f"{stat}_power"] = np.nan
         row["dhet_p_paired"] = paired_p(d["dhet_per_kb"])
+        row["xy_pid_median"], row["xy_pid_lo"], row["xy_pid_hi"] = median_ci95(d["xy_pid"])
         out.append(row)
     return pd.DataFrame(out)
 
@@ -497,6 +535,72 @@ def plot_summary(per, summ, out):
     fig.savefig(f"{out}.pdf", bbox_inches="tight")
     fig.savefig(f"{out}.png", dpi=200, bbox_inches="tight")
     plt.close(fig)
+
+# ---------------------------------------------------------------- X-Y identity
+def plot_xy_identity(results, gw, summ, out, wsize):
+    """Single-male X-Y percent identity: chromosome-wide (median + 95% CI of the
+    median across runs, per group) and by region against time since fixation."""
+    order, col = group_colours(results)
+    regions = results[0]["regions"]
+    null_groups = {r["group"] for r in results if r["is_null"]}
+
+    fig = plt.figure(figsize=(14, 4.8))
+    gs = fig.add_gridspec(1, 2, width_ratios=[2.3, 1])
+    a = fig.add_subplot(gs[0])
+    b = fig.add_subplot(gs[1])
+
+    for r in regions[regions["label"].isin(list(SHADE))].itertuples():
+        a.axvspan(r.start / 1e6, r.end / 1e6, ymin=0.965, ymax=1.0,
+                  color=SHADE[r.label][0], zorder=0, lw=0)
+        for x in (r.start, r.end):
+            a.axvline(x / 1e6, color="0.75", lw=0.6, zorder=0)
+    for r in regions[regions["label"] == "SDR"].itertuples():
+        a.axvline(r.start / 1e6, color="0.55", ls=":", lw=0.8, zorder=0)
+
+    for g in order:
+        d = gw[gw["group"] == g].sort_values("mid")
+        x = d["mid"] / 1e6
+        ls = "--" if g in null_groups else "-"
+        a.fill_between(x, d["xy_pid_lo"], d["xy_pid_hi"], color=col[g], alpha=0.18, lw=0)
+        a.plot(x, d["xy_pid_median"], color=col[g], lw=1.5, ls=ls,
+               label=f"{g} (n={int(d['n_runs'].max())} runs)")
+    y0, y1 = a.get_ylim()
+    a.set_ylim(y0, y1 + 0.08 * (y1 - y0))
+    a.set_ylabel("X$-$Y identity (%), one male per run")
+    a.set_xlabel("position (Mb)")
+    a.ticklabel_format(axis="y", useOffset=False)
+    a.legend(frameon=False, fontsize=8, loc="lower left",
+             title="median; band = 95% CI", title_fontsize=8)
+
+    # region summary
+    groups = (summ[["group", "key", "is_null"]].drop_duplicates()
+              .sort_values(["is_null", "key"], ascending=[False, True]))
+    gorder = list(groups["group"])
+    regs = [r for r in REGION_COL if r in set(summ["region"])]
+    offs = dict(zip(regs, np.linspace(-0.15, 0.15, len(regs))))
+    n_null = int(groups["is_null"].sum())
+    if n_null:
+        b.axvspan(-0.5, n_null - 0.5, color="0.93", zorder=0, lw=0)
+    for region in regs:
+        m = summ[summ["region"] == region].set_index("group").reindex(gorder)
+        xm = np.arange(len(gorder)) + offs[region]
+        yerr = np.vstack([m["xy_pid_median"] - m["xy_pid_lo"], m["xy_pid_hi"] - m["xy_pid_median"]])
+        b.errorbar(xm, m["xy_pid_median"], yerr=yerr, color=REGION_COL[region], lw=1.6,
+                   marker="o", ms=5, capsize=3, label=region)
+    b.set_xticks(range(len(gorder)))
+    b.set_xticklabels(gorder, rotation=30, ha="right")
+    b.set_xlabel("generations since fixation")
+    b.set_ylabel("region X$-$Y identity (%)")
+    b.ticklabel_format(axis="y", useOffset=False)
+    b.legend(frameon=False, fontsize=8)
+
+    fig.suptitle(f"Single-male X$-$Y identity (as aligning one male's Y to his own X); "
+                 f"{wsize // 1000} kb windows", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(f"{out}.pdf", bbox_inches="tight")
+    fig.savefig(f"{out}.png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
 
 # ---------------------------------------------------------------- main
 def main():
@@ -550,6 +654,7 @@ def main():
     summ.drop(columns=["key"]).to_csv(f"{out}.summary.tsv", sep="\t", index=False,
                                        float_format="%.6g")
     plot_summary(per, summ, f"{out}.summary")
+    plot_xy_identity(results, gw, summ, f"{out}.xy_identity", args.window)
     n_null = per.loc[per["is_null"], "prefix"].nunique()
     if 0 < n_null < 20:
         print(f"WARNING: only {n_null} null dataset(s); the null 95th percentile and power "
@@ -565,7 +670,11 @@ def main():
     print("\nsensitivity summary (mean, 95% CI across runs; dhet_p_paired = paired Wilcoxon of "
           "M vs F het within runs;\npower = fraction of runs above the null 95th percentile):")
     print(summ[cols].to_string(index=False, float_format=lambda v: f"{v:.4g}"))
-    print(f"\nwrote {out}.windows.tsv, {out}.windows_by_group.tsv, {out}.regions.tsv, {out}.pdf/.png, "
+    xy = summ[["group", "region", "n", "xy_pid_median", "xy_pid_lo", "xy_pid_hi"]]
+    print("\nsingle-male X-Y identity (%), median and 95% CI across runs:")
+    print(xy.to_string(index=False, float_format=lambda v: f"{v:.5f}"))
+    print(f"\nwrote {out}.xy_identity.pdf/.png")
+    print(f"wrote {out}.windows.tsv, {out}.windows_by_group.tsv, {out}.regions.tsv, {out}.pdf/.png, "
           f"{out}.summary.tsv, {out}.summary_per_dataset.tsv, {out}.summary.pdf/.png")
 
 
